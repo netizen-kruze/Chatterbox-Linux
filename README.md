@@ -214,7 +214,8 @@ was also accurate. The picker lists the languages it does best.
 
 ## Updates
 
-**Settings → Updates → Check for updates** asks this repository's GitHub
+**Settings → Updates → Check for updates** (the first section on the
+Settings tab) asks this repository's GitHub
 Releases page for a newer version and installs it in place: the new file
 is downloaded, checked against the SHA-256 published with the release,
 given its executable bit and put beside the running binary; Chatterbox
@@ -407,6 +408,12 @@ from any machine says what it ran on.
 
 ## What's new
 
+- **1.7.3** — **Updates is the first thing on the Settings tab.** Check for
+  updates and its Update now button used to sit below the caption
+  settings, the app-grid entry and the speed check, a scroll away. The
+  section now opens the tab, the caption settings follow under their own
+  heading, and the startup notice's **Open Updates** button lands at the
+  top of the tab.
 - **1.7.2** — **the binary is never changed under a running process.**
   A single-file .NET app reads every assembly it has not used yet from
   its own executable, so renaming or deleting that file while the app
