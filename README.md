@@ -39,8 +39,8 @@ it too. The Windows app is a separate project.
   toast offers the fix for your machine; a built-in speed check (also
   `--bench` from a terminal) rates every installed engine in under a minute.
 - **In-app updates** (1.6) — one click fetches the next release from this
-  repository's Releases page, verified against its published SHA-256, and
-  swaps the binary wherever you run it from.
+  repository's Releases page, verified against a manifest signed with the
+  publisher's key (1.8), and swaps the binary wherever you run it from.
 - **Private by construction** — no telemetry, no accounts; every download
   is hash-pinned; the complete network list is under Privacy & network.
 
@@ -49,7 +49,9 @@ it too. The Windows app is a separate project.
 Get the latest `Chatterbox-<version>-linux-x64` from the **Releases** page
 of this repository — one file, the whole app: the .NET runtime, the
 interface and the speech components are inside it. Each release lists the
-file's SHA-256; the running app shows its version under **Settings →
+file's SHA-256 and carries a signed manifest (`.manifest.json` +
+`.manifest.sig`, used by the in-app updater; you don't need them for a
+manual download); the running app shows its version under **Settings →
 About**.
 
 ## Quick start (two minutes)
@@ -216,12 +218,20 @@ was also accurate. The picker lists the languages it does best.
 
 **Settings → Updates → Check for updates** (the first section on the
 Settings tab) asks this repository's GitHub
-Releases page for a newer version and installs it in place: the new file
-is downloaded, checked against the SHA-256 published with the release,
-given its executable bit and put beside the running binary; Chatterbox
-then exits, the new file takes the old one's name (wherever that is — the
-app-grid install in `~/.local/share/Chatterbox/app`, or the file you ran
-from Downloads) and the new version starts. `Chatterbox --update` does
+Releases page for a newer version and installs it in place. Since 1.8.0
+only a release whose manifest is signed with the publisher's key counts:
+the manifest names the product, the platform, the version, the file and
+its SHA-256, and the key that checks it is built into the app, so a
+release cannot be faked by anyone who merely can edit the Releases page.
+The file is downloaded over HTTPS (stopped the moment it runs past the
+signed size), checked against the signed SHA-256, given its executable bit
+and put beside the running binary; Chatterbox then exits, and once it is
+gone the new file takes the old one's name in a single atomic rename
+(wherever that is — the app-grid install in
+`~/.local/share/Chatterbox/app`, or the file you ran from Downloads) and
+the new version starts. The old binary is kept as `Chatterbox.old` until
+the new version's window has come up; a new version that fails to get
+that far on three starts in a row is put back automatically. `Chatterbox --update` does
 the same from a terminal, without the restart. **Check when
 Chatterbox starts** (on by default since 1.7.1) tells you at startup when
 a new version exists — it never installs anything by itself; switch it
@@ -266,8 +276,31 @@ complete network activity:
 
 That is the entire list. The window is a WebKitGTK view of files inside
 the app; it performs no background networking of its own. Your speech is
-transcribed locally and is never transmitted anywhere, and so is its
-translation.
+transcribed locally and is never transmitted anywhere by Chatterbox, and
+so is its translation.
+
+**What VRChat does with your captions.** The captions go into VRChat's
+chatbox — that is the point — and VRChat shows the chatbox to the other
+players in your instance. Anything you say while captions run is visible to
+them as text, the same as typing it.
+
+**What stays on your PC** (in `~/.local/share/Chatterbox/`):
+
+- `stt_settings.json` and its backup `stt_settings.json.bak` — your choices,
+  including the auto-start list (the display names and VRChat user ids of the
+  players you added). A damaged settings file is kept as `.corrupt` for
+  diagnosis; delete the folder (or `--uninstall --purge`) to reset everything.
+- `last_boot.log` and `error.log` — what happened at startup and what went
+  wrong, with your hardware, distribution and microphone name. Your home
+  folder is written as `~`, so the account name does not appear, and other
+  programs' command-line arguments (Steam's, in launch-option mode) are not
+  recorded. Have a look before attaching them to a bug report.
+- `hotwords.txt` — only while captions run with name boost on: the names of
+  the players around you, handed to the speech engine. It is deleted when
+  captions stop.
+- Downloaded models and packs.
+
+Nothing in that folder is uploaded anywhere.
 
 ## Troubleshooting
 
@@ -408,6 +441,26 @@ from any machine says what it ran on.
 
 ## What's new
 
+- **1.8.0** — **an independent code audit, every finding fixed** (the
+  Windows build's 1.8.0 fixes, ported). Updates install only releases
+  signed with the publisher's key, over HTTPS, and keep the previous
+  version until the new one has opened its window (three failed starts in
+  a row put it back). Safe boot now holds back *every* automatic caption
+  start until you press Start, not just the first one. The room and its
+  players are forgotten when the instance closes, when you leave without
+  joining another within 30 s, or when VRChat's log is replaced; log lines
+  only count when the event marker opens the message, and only real
+  `usr_` ids split off a name. Translation runs in one ordered queue (at
+  most three waiting, none older than 15 s) and its model is freed only
+  after the last pass. Engine, GPU and translation packs install all or
+  nothing, Verify reports a half-installed pack, and a truncated catalog
+  Whisper model is never loaded. Downloads stop at the expected size,
+  check resumed ranges and give up on a silent server after 30 s. The
+  microphone list shows the saved microphone by name, and auto-start no
+  longer falls back to another microphone. The Captions view shows the
+  final text VRChat gets, not the last partial. Settings files are
+  validated, and a good backup is never overwritten by a damaged file.
+  Logs write your home folder as `~` and leave out Steam's command line.
 - **1.7.3** — **Updates is the first thing on the Settings tab.** Check for
   updates and its Update now button used to sit below the caption
   settings, the app-grid entry and the speed check, a scroll away. The
@@ -471,11 +524,20 @@ On Fedora: `sudo dnf install dotnet-sdk-9.0`, then
 ```
 dotnet build Chatterbox.sln          # debug build + tests project
 dotnet test src/Chatterbox.Tests/Chatterbox.Tests.csproj
-./build.sh                           # release: one self-contained file in releases/
+./build.sh                           # release: one self-contained file in releases/, signed
+./build.sh --no-sign                 # the same, unsigned (a local build that won't be published)
 ```
 
+`build.sh` signs the release with the publisher's private key (never in
+this repository: `CHATTERBOX_SIGNING_KEY`, else `~/Claude/Keys/…`, or the
+Windows profile's under WSL) via `tools/ReleaseSigner`, writing
+`<file>.manifest.json` and `<file>.manifest.sig` beside it. Upload both
+with the release file: the in-app updater of 1.8.0 and later refuses a
+release without them. The SHA-256 line it prints goes in the release
+notes, where versions before 1.8.0 look for it.
+
 The same file can be cross-built on a Windows machine with the .NET 9
-SDK: `.\build.ps1`.
+SDK: `.\build.ps1` (signs the same way; `-NoSign` skips it).
 
 ## License
 

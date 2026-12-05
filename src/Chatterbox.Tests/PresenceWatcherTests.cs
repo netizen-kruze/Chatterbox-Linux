@@ -40,8 +40,8 @@ public sealed class PresenceWatcherTests : IDisposable
     public void CatchUp_RebuildsRoster_WithoutRaisingEvents()
     {
         Append("[Behaviour] Joining wrld_aaa:1234~private(usr_me)");
-        Append("[Behaviour] OnPlayerJoined Alice (usr_alice)");
-        Append("[Behaviour] OnPlayerJoined Bob (usr_bob)");
+        Append("[Behaviour] OnPlayerJoined Alice (usr_a11ce000-0000-4000-8000-000000000001)");
+        Append("[Behaviour] OnPlayerJoined Bob (usr_b0b00000-0000-4000-8000-000000000002)");
 
         int events = 0;
         using var w = new PresenceWatcher(_dir);
@@ -53,7 +53,7 @@ public sealed class PresenceWatcherTests : IDisposable
         Assert.Equal(0, events);
         Assert.Equal(2, w.PlayerCount);
         Assert.Equal("wrld_aaa", w.CurrentWorldId);
-        Assert.Contains(w.GetCurrentPlayers(), p => p.UserId == "usr_alice" && p.DisplayName == "Alice");
+        Assert.Contains(w.GetCurrentPlayers(), p => p.UserId == "usr_a11ce000-0000-4000-8000-000000000001" && p.DisplayName == "Alice");
     }
 
     [Fact]
@@ -63,10 +63,10 @@ public sealed class PresenceWatcherTests : IDisposable
         (string uid, string name)? seen = null;
         w.PlayerJoined += (uid, name) => seen = (uid, name);
 
-        Append("[Behaviour] OnPlayerJoined Alice (usr_alice)");
+        Append("[Behaviour] OnPlayerJoined Alice (usr_a11ce000-0000-4000-8000-000000000001)");
         w.PollOnce();
 
-        Assert.Equal(("usr_alice", "Alice"), seen);
+        Assert.Equal(("usr_a11ce000-0000-4000-8000-000000000001", "Alice"), seen);
         Assert.Equal(1, w.PlayerCount);
     }
 
@@ -91,8 +91,8 @@ public sealed class PresenceWatcherTests : IDisposable
         int events = 0;
         w.PlayerJoined += (_, _) => events++;
 
-        Append("[Behaviour] OnPlayerJoined Alice (usr_alice)");
-        Append("[Behaviour] OnPlayerJoined Alice (usr_alice)");
+        Append("[Behaviour] OnPlayerJoined Alice (usr_a11ce000-0000-4000-8000-000000000001)");
+        Append("[Behaviour] OnPlayerJoined Alice (usr_a11ce000-0000-4000-8000-000000000001)");
         w.PollOnce();
 
         Assert.Equal(1, events);
@@ -103,15 +103,15 @@ public sealed class PresenceWatcherTests : IDisposable
     public void Leave_RemovesPlayer_AndRaises()
     {
         using var w = StartWatcher();
-        Append("[Behaviour] OnPlayerJoined Alice (usr_alice)");
+        Append("[Behaviour] OnPlayerJoined Alice (usr_a11ce000-0000-4000-8000-000000000001)");
         w.PollOnce();
 
         (string uid, string name)? left = null;
         w.PlayerLeft += (uid, name) => left = (uid, name);
-        Append("[Behaviour] OnPlayerLeft Alice (usr_alice)");
+        Append("[Behaviour] OnPlayerLeft Alice (usr_a11ce000-0000-4000-8000-000000000001)");
         w.PollOnce();
 
-        Assert.Equal(("usr_alice", "Alice"), left);
+        Assert.Equal(("usr_a11ce000-0000-4000-8000-000000000001", "Alice"), left);
         Assert.Equal(0, w.PlayerCount);
     }
 
@@ -119,7 +119,7 @@ public sealed class PresenceWatcherTests : IDisposable
     public void UidlessLeave_FallsBackToNameRemoval()
     {
         using var w = StartWatcher();
-        Append("[Behaviour] OnPlayerJoined Alice (usr_alice)");
+        Append("[Behaviour] OnPlayerJoined Alice (usr_a11ce000-0000-4000-8000-000000000001)");
         w.PollOnce();
 
         Append("[Behaviour] OnPlayerLeft Alice");
@@ -135,7 +135,7 @@ public sealed class PresenceWatcherTests : IDisposable
         int events = 0;
         w.PlayerLeft += (_, _) => events++;
 
-        Append("[Behaviour] OnPlayerLeft Stranger (usr_x)");
+        Append("[Behaviour] OnPlayerLeft Stranger (usr_c0000000-0000-4000-8000-000000000003)");
         w.PollOnce();
 
         Assert.Equal(0, events);
@@ -145,7 +145,7 @@ public sealed class PresenceWatcherTests : IDisposable
     public void WorldChange_ClearsRoster_AndRaises()
     {
         using var w = StartWatcher();
-        Append("[Behaviour] OnPlayerJoined Alice (usr_alice)");
+        Append("[Behaviour] OnPlayerJoined Alice (usr_a11ce000-0000-4000-8000-000000000001)");
         w.PollOnce();
 
         string? world = null;
@@ -176,7 +176,7 @@ public sealed class PresenceWatcherTests : IDisposable
     {
         using var w = StartWatcher();
         Append("[Behaviour] Joining wrld_ddd:9~public padded");
-        Append("[Behaviour] OnPlayerJoined Alice (usr_alice)");
+        Append("[Behaviour] OnPlayerJoined Alice (usr_a11ce000-0000-4000-8000-000000000001)");
         w.PollOnce();
 
         int closed = 0;
@@ -192,7 +192,7 @@ public sealed class PresenceWatcherTests : IDisposable
     public void TruncatedLogFile_ResetsCleanly()
     {
         using var w = StartWatcher();
-        Append("[Behaviour] OnPlayerJoined Alice (usr_alice)");
+        Append("[Behaviour] OnPlayerJoined Alice (usr_a11ce000-0000-4000-8000-000000000001)");
         w.PollOnce();
         Assert.Equal(1, w.PlayerCount);
 
@@ -207,7 +207,7 @@ public sealed class PresenceWatcherTests : IDisposable
     public void GameNotRunning_AtBoot_IgnoresStaleLogRoster()
     {
         Append("[Behaviour] Joining wrld_old:1~public padded");
-        Append("[Behaviour] OnPlayerJoined Ghost (usr_ghost)");
+        Append("[Behaviour] OnPlayerJoined Ghost (usr_90057000-0000-4000-8000-000000000004)");
 
         int closed = 0;
         using var w = new PresenceWatcher(_dir);
@@ -229,7 +229,7 @@ public sealed class PresenceWatcherTests : IDisposable
         w.IsGameRunning = () => running;
         w.Start(poll: false);
         Append("[Behaviour] Joining wrld_live:2~public padded");
-        Append("[Behaviour] OnPlayerJoined Alice (usr_alice)");
+        Append("[Behaviour] OnPlayerJoined Alice (usr_a11ce000-0000-4000-8000-000000000001)");
         w.PollOnce();
         Assert.Equal(1, w.PlayerCount);
 
@@ -248,7 +248,7 @@ public sealed class PresenceWatcherTests : IDisposable
     public void ShortLines_AreIgnored()
     {
         using var w = StartWatcher();
-        File.AppendAllText(_logPath, "OnPlayerJoined X (usr_x)\n"); // < 30 chars
+        File.AppendAllText(_logPath, "OnPlayerJoined X (usr_c0000000-0000-4000-8000-000000000003)\n"); // < 30 chars
         w.PollOnce();
         Assert.Equal(0, w.PlayerCount);
     }
@@ -269,8 +269,8 @@ public sealed class PresenceWatcherTests : IDisposable
             while (written + filler.Length <= target - 2) { sw.Write(filler); written += filler.Length; }
             int rem = (int)(target - written);
             if (rem > 0) { sw.Write(new string('x', rem - 1)); sw.Write('\n'); }
-            sw.Write(prefix + "ë Ångström (usr_zoe)\n");
-            sw.Write("2026.08.28 12:00:00 Log        -  [Behaviour] OnPlayerJoined Bob (usr_bob)\n");
+            sw.Write(prefix + "ë Ångström (usr_20e00000-0000-4000-8000-000000000005)\n");
+            sw.Write("2026.08.28 12:00:00 Log        -  [Behaviour] OnPlayerJoined Bob (usr_b0b00000-0000-4000-8000-000000000002)\n");
         }
 
         using var w = new PresenceWatcher(_dir);
@@ -278,7 +278,7 @@ public sealed class PresenceWatcherTests : IDisposable
         w.Start(poll: false);
 
         Assert.Equal(2, w.PlayerCount);
-        Assert.Contains(w.GetCurrentPlayers(), p => p.DisplayName == "Zoë Ångström" && p.UserId == "usr_zoe");
+        Assert.Contains(w.GetCurrentPlayers(), p => p.DisplayName == "Zoë Ångström" && p.UserId == "usr_20e00000-0000-4000-8000-000000000005");
     }
 
     // PowerShell 5.1 and some editors write a byte-order mark; the first
@@ -346,7 +346,7 @@ public sealed class PresenceWatcherTests : IDisposable
         w.PollOnce();
         Assert.Equal(VrchatLogHealth.Empty, w.LogHealth);
 
-        Append("[Behaviour] OnPlayerJoined Alice (usr_alice)");
+        Append("[Behaviour] OnPlayerJoined Alice (usr_a11ce000-0000-4000-8000-000000000001)");
         w.PollOnce();
         Assert.Equal(VrchatLogHealth.Writing, w.LogHealth);
         Assert.Null(w.CurrentWorldId);
@@ -414,7 +414,7 @@ public sealed class PresenceWatcherTests : IDisposable
     public void DescribeLog_CountsWithoutNamesOrIds()
     {
         Append("[Behaviour] Joining wrld_aaa:1234~private(usr_me)");
-        Append("[Behaviour] OnPlayerJoined Alice (usr_alice)");
+        Append("[Behaviour] OnPlayerJoined Alice (usr_a11ce000-0000-4000-8000-000000000001)");
         using var w = StartTimedWatcher();
 
         var line = w.DescribeLog();
@@ -465,5 +465,232 @@ public sealed class PresenceWatcherTests : IDisposable
         w.PollOnce();
         Assert.Equal(VrchatLogHealth.Writing, w.LogHealth);
         Assert.Equal("wrld_late", w.CurrentWorldId);
+    }
+
+    // ── Codex audit C5: room state must not outlive the room ──
+
+    private const string AliceId = "usr_a11ce000-0000-4000-8000-000000000001";
+
+    [Fact]
+    public void InstanceClosed_ForTheCurrentInstance_ClearsRosterAndRaises()
+    {
+        using var w = StartWatcher();
+        Append("[Behaviour] Joining wrld_aaa:1234~private(usr_me)~region(eu)");
+        Append($"[Behaviour] OnPlayerJoined Alice ({AliceId})");
+        w.PollOnce();
+
+        string? closed = null;
+        w.InstanceClosed += loc => closed = loc;
+        Append("[Behaviour] Instance closed: wrld_aaa:1234~private(usr_me)");
+        w.PollOnce();
+
+        Assert.Equal("wrld_aaa:1234~private(usr_me)", closed);
+        Assert.Equal(0, w.PlayerCount);
+        Assert.Null(w.CurrentWorldId);
+    }
+
+    [Fact]
+    public void InstanceClosed_WithoutTheBehaviourTag_StillCounts()
+    {
+        using var w = StartWatcher();
+        Append("[Behaviour] Joining wrld_aaa:1234~public padded");
+        Append($"[Behaviour] OnPlayerJoined Alice ({AliceId})");
+        w.PollOnce();
+        Append("Instance closed: wrld_aaa:1234~public");
+        w.PollOnce();
+        Assert.Equal(0, w.PlayerCount);
+    }
+
+    [Fact]
+    public void InstanceClosed_ForAnotherInstance_ChangesNothing()
+    {
+        using var w = StartWatcher();
+        Append("[Behaviour] Joining wrld_aaa:1234~public padded");
+        Append($"[Behaviour] OnPlayerJoined Alice ({AliceId})");
+        w.PollOnce();
+
+        int closed = 0;
+        w.InstanceClosed += _ => closed++;
+        Append("[Behaviour] Instance closed: wrld_aaa:9999~public");
+        Append("[Behaviour] Instance closed: wrld_zzz:1234~public");
+        w.PollOnce();
+
+        Assert.Equal(0, closed);
+        Assert.Equal(1, w.PlayerCount);
+        Assert.Equal("wrld_aaa", w.CurrentWorldId);
+    }
+
+    [Fact]
+    public void LeftRoom_WithNoJoin_ClearsRosterAfterTheGrace()
+    {
+        using var w = StartTimedWatcher();
+        Append("[Behaviour] Joining wrld_aaa:1234~public padded");
+        Append($"[Behaviour] OnPlayerJoined Alice ({AliceId})");
+        w.PollOnce();
+
+        int closed = 0;
+        w.InstanceClosed += _ => closed++;
+        Append("[Behaviour] OnLeftRoom");
+        w.PollOnce();
+        _now += PresenceWatcher.LeftRoomGraceMs - 1;
+        w.PollOnce();
+        Assert.Equal(1, w.PlayerCount);   // a world hop still has time to log its join
+
+        _now += 1;
+        w.PollOnce();
+        Assert.Equal(1, closed);
+        Assert.Equal(0, w.PlayerCount);
+        Assert.Null(w.CurrentWorldId);
+
+        _now += PresenceWatcher.LeftRoomGraceMs * 2;
+        w.PollOnce();
+        Assert.Equal(1, closed);          // said once, not every poll
+    }
+
+    [Fact]
+    public void LeftRoom_FollowedByAJoin_DoesNotExpire()
+    {
+        using var w = StartTimedWatcher();
+        Append("[Behaviour] Joining wrld_aaa:1234~public padded");
+        w.PollOnce();
+        Append("[Behaviour] OnLeftRoom");
+        Append("[Behaviour] Joining wrld_bbb:5~public padded");
+        Append($"[Behaviour] OnPlayerJoined Alice ({AliceId})");
+        w.PollOnce();
+
+        int closed = 0;
+        w.InstanceClosed += _ => closed++;
+        _now += PresenceWatcher.LeftRoomGraceMs * 2;
+        w.PollOnce();
+
+        Assert.Equal(0, closed);
+        Assert.Equal(1, w.PlayerCount);
+        Assert.Equal("wrld_bbb", w.CurrentWorldId);
+    }
+
+    [Fact]
+    public void LogFileDeleted_ClearsRosterAndRaises()
+    {
+        using var w = StartWatcher();
+        Append("[Behaviour] Joining wrld_aaa:1234~public padded");
+        Append($"[Behaviour] OnPlayerJoined Alice ({AliceId})");
+        w.PollOnce();
+
+        int closed = 0;
+        w.InstanceClosed += _ => closed++;
+        File.Delete(_logPath);
+        w.PollOnce();
+
+        Assert.Equal(1, closed);
+        Assert.Equal(0, w.PlayerCount);
+        Assert.Null(w.CurrentWorldId);
+        Assert.Null(w.LogFileName);
+    }
+
+    // ── Codex audit C9: same-path replacement, over-long lines, poll budget ──
+
+    [Fact]
+    public void SamePathReplacement_AsLongAsTheOld_ResetsAndRereads()
+    {
+        using var w = StartWatcher();
+        Append("[Behaviour] Joining wrld_aaa:1234~public padded");
+        Append($"[Behaviour] OnPlayerJoined Alice ({AliceId})");
+        w.PollOnce();
+        long oldLength = new FileInfo(_logPath).Length;
+
+        int closed = 0;
+        w.InstanceClosed += _ => closed++;
+        // A different file under the same name, longer than the old one.
+        File.Delete(_logPath);
+        var text = "2026.08.28 13:00:00 Log        -  [Behaviour] Joining wrld_new:7~public padded\n"
+                 + "2026.08.28 13:00:01 Log        -  [Behaviour] OnPlayerJoined Bob (usr_b0b00000-0000-4000-8000-000000000002)\n";
+        while (text.Length < oldLength + 10) text += "2026.08.28 13:00:02 Log        -  unrelated padding line here\n";
+        File.WriteAllText(_logPath, text);
+        w.PollOnce();
+
+        Assert.Equal(1, closed);
+        Assert.Equal("wrld_new", w.CurrentWorldId);
+        Assert.Single(w.GetCurrentPlayers(), p => p.DisplayName == "Bob");
+    }
+
+    [Fact]
+    public void OverlongLine_IsSkipped_AndTheNextLineStillParses()
+    {
+        using var w = StartWatcher();
+        File.AppendAllText(_logPath, "2026.08.28 12:00:00 Log        -  " + new string('x', PresenceWatcher.MaxLineBytes * 3));
+        w.PollOnce();   // no newline yet: the fragment must not be kept whole
+        File.AppendAllText(_logPath, new string('y', PresenceWatcher.MaxLineBytes) + "\n");
+        Append($"[Behaviour] OnPlayerJoined Alice ({AliceId})");
+        w.PollOnce();
+
+        Assert.Single(w.GetCurrentPlayers(), p => p.UserId == AliceId);
+    }
+
+    [Fact]
+    public void LivePoll_ReadsABoundedAmount_AndCatchesUpOnLaterPolls()
+    {
+        using var w = StartWatcher();
+        var filler = "2026.08.28 12:00:00 Log        -  filler line to make the log grow quickly\n";
+        var sb = new System.Text.StringBuilder();
+        while (sb.Length < PresenceWatcher.MaxLiveBytesPerPoll + (1 << 20)) sb.Append(filler);
+        File.AppendAllText(_logPath, sb.ToString());
+        Append($"[Behaviour] OnPlayerJoined Alice ({AliceId})");
+
+        w.PollOnce();
+        Assert.Equal(0, w.PlayerCount);   // the join is past this poll's budget
+        w.PollOnce();
+        Assert.Equal(1, w.PlayerCount);
+    }
+
+    // ── Codex audit C8: markers only at the message start; real ids only ──
+
+    [Fact]
+    public void MarkerQuotedMidLine_IsNotAnEvent()
+    {
+        using var w = StartWatcher();
+        Append("[Behaviour] Joining wrld_aaa:1234~public padded");
+        Append($"Some diagnostic said: [Behaviour] OnPlayerJoined Mallory ({AliceId})");
+        Append("[Behaviour] Debug text mentioning Lost connection to realtime network in passing");
+        Append($"[Behaviour] OnPlayerJoined Alice ({AliceId})");
+        w.PollOnce();
+        Append("note: Lost connection to realtime network (quoted)");
+        w.PollOnce();
+
+        Assert.Single(w.GetCurrentPlayers(), p => p.DisplayName == "Alice");
+    }
+
+    [Fact]
+    public void ConnectionLost_BehindAnotherTag_StillCounts()
+    {
+        using var w = StartWatcher();
+        Append($"[Behaviour] OnPlayerJoined Alice ({AliceId})");
+        w.PollOnce();
+        Append("[Network] Lost connection to realtime network");
+        w.PollOnce();
+        Assert.Equal(0, w.PlayerCount);
+    }
+
+    [Fact]
+    public void LineWithoutTheLevelAndDashPrefix_IsIgnored()
+    {
+        using var w = StartWatcher();
+        File.AppendAllText(_logPath, $"2026.08.28 12:00:00 [Behaviour] OnPlayerJoined Alice ({AliceId})\n");
+        w.PollOnce();
+        Assert.Equal(0, w.PlayerCount);
+    }
+
+    [Theory]
+    [InlineData("Bob (Builder)", "Bob (Builder)", "")]
+    [InlineData("Bob (usr_bob)", "Bob (usr_bob)", "")]
+    [InlineData("Bob (usr_b0b00000-0000-4000-8000-000000000002)", "Bob", "usr_b0b00000-0000-4000-8000-000000000002")]
+    [InlineData("Bob (the 2nd) (usr_b0b00000-0000-4000-8000-000000000002)", "Bob (the 2nd)", "usr_b0b00000-0000-4000-8000-000000000002")]
+    public void OnlyARealUserIdSplitsOffTheName(string logged, string name, string uid)
+    {
+        using var w = StartWatcher();
+        Append($"[Behaviour] OnPlayerJoined {logged}");
+        w.PollOnce();
+        var p = Assert.Single(w.GetCurrentPlayers());
+        Assert.Equal(name, p.DisplayName);
+        Assert.Equal(uid, p.UserId);
     }
 }

@@ -133,6 +133,7 @@ public class SttSettingsTests : IDisposable
         SttSettings.ResetForTests();
         SttSettings.HasRunBeforeOverride = true;
         File.Delete(_path);
+        File.Delete(_path + ".bak");                  // the whole folder "invisible": no backup either
         var t = SttSettings.LoadWithRetry(TimeSpan.FromMilliseconds(200));
         t.TranslateTarget = "fr";                     // not the default ("ja"): a real change
         File.WriteAllText(_path, System.Text.Json.JsonSerializer.Serialize(new SttSettings { TranslateTarget = "de" }));
@@ -219,5 +220,110 @@ public class SttSettingsTests : IDisposable
         Assert.False(SttSettings.ProvisionalDefaults);
         Assert.True(File.Exists(_path));
         Assert.Equal("settings file", (SttSettings.Load(), SttSettings.LastLoadSource).LastLoadSource);
+    }
+
+    // ── validation and last-known-good (Codex audit C14) ──
+
+    [Fact]
+    public void NullWatchList_IsTreatedAsDamaged_AndRecoversFromBackup()
+    {
+        WithFriends("alice").Save();
+        WithFriends("alice", "bob").Save();          // .bak = alice
+        File.WriteAllText(_path, "{ \"AutoStartEnabled\": true, \"AutoStartFriends\": null }");
+        var loaded = SttSettings.Load();
+        Assert.StartsWith("backup", SttSettings.LastLoadSource);
+        Assert.Equal(new[] { "alice" }, loaded.AutoStartFriends.Select(f => f.Name));
+    }
+
+    [Fact]
+    public void NullWatchList_NoBackup_BecomesEmptyList_NotNull()
+    {
+        File.WriteAllText(_path, "{ \"AutoStartFriends\": null, \"InputDeviceName\": null }");
+        var loaded = SttSettings.Load();
+        Assert.NotNull(loaded.AutoStartFriends);
+        Assert.Equal("", loaded.InputDeviceName);
+    }
+
+    [Fact]
+    public void OutOfRangeValues_AreClamped_NotRejected()
+    {
+        File.WriteAllText(_path, "{ \"IntervalMs\": 5, \"NewLineGapMs\": 99999, \"ClearGapMs\": 1, \"Engine\": \"bogus\", \"InputDeviceIndex\": -4 }");
+        var s = SttSettings.Load();
+        Assert.Equal("settings file", SttSettings.LastLoadSource);
+        Assert.Equal(1000, s.IntervalMs);
+        Assert.Equal(10_000, s.NewLineGapMs);
+        Assert.True(s.ClearGapMs > s.NewLineGapMs);
+        Assert.Equal("parakeet", s.Engine);
+        Assert.Equal(0, s.InputDeviceIndex);
+    }
+
+    [Fact]
+    public void MissingPrimary_WithBackup_UsesTheBackup()
+    {
+        WithFriends("alice").Save();
+        WithFriends("alice", "bob").Save();          // .bak = alice
+        File.Delete(_path);
+        var loaded = SttSettings.Load();
+        Assert.StartsWith("backup", SttSettings.LastLoadSource);
+        Assert.Equal(new[] { "alice" }, loaded.AutoStartFriends.Select(f => f.Name));
+    }
+
+    [Fact]
+    public void SaveAfterRecoveringFromBackup_KeepsTheGoodBackup()
+    {
+        WithFriends("alice").Save();
+        WithFriends("alice", "bob").Save();          // .bak = alice
+        File.WriteAllText(_path, "garbage");
+        var s = SttSettings.Load();                  // from .bak
+        s.Engine = "whisper";
+        Assert.True(s.Save());
+        // The damaged primary must not have become the backup.
+        var bak = System.Text.Json.JsonSerializer.Deserialize<SttSettings>(File.ReadAllText(_path + ".bak"));
+        Assert.NotNull(bak);
+        Assert.Equal(new[] { "alice" }, bak!.AutoStartFriends.Select(f => f.Name));
+        Assert.Equal("whisper", SttSettings.Load().Engine);
+    }
+
+    [Fact]
+    public void ProvisionalEditBackToDefault_SurvivesRecovery()
+    {
+        SttSettings.HasRunBeforeOverride = true;
+        var s = SttSettings.LoadWithRetry(TimeSpan.Zero);
+        Assert.True(SttSettings.ProvisionalDefaults);
+        s.Engine = "parakeet";                       // explicitly chosen, and equal to the default
+        File.WriteAllText(_path, System.Text.Json.JsonSerializer.Serialize(new SttSettings { Engine = "whisper" }));
+        Assert.True(s.TryRecoverFromDisk());
+        Assert.Equal("parakeet", s.Engine);
+        Assert.Equal("parakeet", SttSettings.Load().Engine);
+    }
+
+    [Fact]
+    public void ExitWhileProvisional_NeverWritesTheSettingsFile_ButKeepsChangesForNextLoad()
+    {
+        SttSettings.HasRunBeforeOverride = true;
+        var s = SttSettings.LoadWithRetry(TimeSpan.Zero);
+        s.TranslateTarget = "fr";
+        s.KeepProvisionalChangesAtExit();
+        Assert.False(File.Exists(_path));             // no defaults over a file that may reappear
+        Assert.True(File.Exists(_path + ".pending"));
+
+        // Next start: the real file is back; the kept change lands on it.
+        SttSettings.ResetForTests();
+        File.WriteAllText(_path, System.Text.Json.JsonSerializer.Serialize(WithFriends("alice")));
+        var next = SttSettings.Load();
+        Assert.Equal("fr", next.TranslateTarget);
+        Assert.Equal(new[] { "alice" }, next.AutoStartFriends.Select(f => f.Name));
+        Assert.False(File.Exists(_path + ".pending"));
+        Assert.Equal("fr", SttSettings.Load().TranslateTarget);
+    }
+
+    [Fact]
+    public void ExitWhileProvisional_NothingChanged_WritesNothing()
+    {
+        SttSettings.HasRunBeforeOverride = true;
+        var s = SttSettings.LoadWithRetry(TimeSpan.Zero);
+        s.KeepProvisionalChangesAtExit();
+        Assert.False(File.Exists(_path));
+        Assert.False(File.Exists(_path + ".pending"));
     }
 }

@@ -75,7 +75,11 @@ public sealed class RollingChatboxBuffer
             TrimFront(lines, _maxChars, keepAtLeastOneWord: true);
 
             var text = string.Join('\n', lines.Select(l => string.Join(' ', l)));
-            return text.Length > _maxChars ? text[^_maxChars..] : text;
+            if (text.Length <= _maxChars) return text;
+            // Keep the tail, but never start with the second half of a
+            // surrogate pair (an emoji cut in two).
+            var tail = text[^_maxChars..];
+            return char.IsLowSurrogate(tail[0]) ? tail[1..] : tail;
         }
     }
 
@@ -124,6 +128,9 @@ public sealed class RollingChatboxBuffer
                 case '“' or '”': sb.Append('"'); break;
                 case '–' or '—': sb.Append('-'); break;
                 case '…': sb.Append("..."); break;
+                // Control characters (a NUL would end the OSC string): a
+                // space, so words on either side stay apart.
+                case < ' ' or '\u007F': sb.Append(' '); break;
                 default: sb.Append(c); break;
             }
         }

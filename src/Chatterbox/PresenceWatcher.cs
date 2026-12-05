@@ -67,8 +67,11 @@ public sealed class PresenceWatcher : IDisposable
     private readonly object _pollGate = new();
 
     private string? _logPath;
+    private (ulong Volume, ulong Index)? _logId; // which file _logPath named when it was opened (see LogFileId)
     private long _offset;
     private byte[] _carryBytes = Array.Empty<byte>();   // the trailing partial line, kept for the next read
+    private bool _skipToNewline;      // an oversized line is being thrown away up to its end
+    private long _leftRoomAt = -1;    // NowMs of an OnLeftRoom no world join has followed yet; -1 = none
     private long _logLines;           // timestamped lines read from the current file
     private long _healthSince = -1;   // NowMs when VRChat was first seen running with this file; -1 = not running
     private string? _location;        // full instance string from the Joining line
@@ -157,6 +160,7 @@ public sealed class PresenceWatcher : IDisposable
             RelocateLogDirIfMissing();
             Drain(live: true);
             ReconcileGameState(live: true);
+            ExpireLeftRoom();
             UpdateLogHealth();
         }
         catch (Exception ex) { Say($"poll error: {ex.Message}"); }
@@ -168,20 +172,37 @@ public sealed class PresenceWatcher : IDisposable
     private const int ReadBlockBytes = 1 << 20;
     private byte[]? _block;   // reused: a fresh megabyte per poll is needless large-object churn
 
+    // No real VRChat line comes near this. A file with no line breaks (a
+    // corrupt log, or one pointed at by hand) must not grow the kept partial
+    // line without end, nor be copied whole on every read.
+    internal const int MaxLineBytes = 64 * 1024;
+    // A live poll reads at most this much; the rest waits for the next poll,
+    // a second later. A log that grows very fast then cannot hold the poll
+    // callback (and the presence lock) for long. Boot catch-up reads all of
+    // the file, since the roster must describe the end of it.
+    internal const int MaxLiveBytesPerPoll = 8 << 20;
+
     private void Drain(bool live)
     {
         var newest = NewestLogFile();
-        if (newest == null) { if (_logPath == null) Say("no output_log_*.txt found"); return; }
+        if (newest == null)
+        {
+            if (_logPath == null) { Say("no output_log_*.txt found"); return; }
+            // The file being followed is gone (deleted by hand, or the folder
+            // was cleared): whatever it said about the room no longer stands.
+            _logPath = null;
+            _logId = null;
+            ResetFileState(live, "log file is gone");
+            return;
+        }
 
         if (newest != _logPath)
         {
             // A new game session writes a new file; start it from zero.
             _logPath = newest;
-            _offset = 0;
-            _carryBytes = Array.Empty<byte>();
-            _logLines = 0;
+            _logId = null;
+            ResetFileState(live, null);
             _healthSince = GameRunning ? NowMs() : -1;   // a new session gets its own grace period
-            ClearRoster();
             Say($"following {Path.GetFileName(newest)}");
         }
 
@@ -193,21 +214,25 @@ public sealed class PresenceWatcher : IDisposable
         try
         {
             using var fs = new FileStream(_logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            if (fs.Length < _offset)
-            {
-                // Truncated/replaced in place — start over.
-                _offset = 0;
-                _carryBytes = Array.Empty<byte>();
-                _logLines = 0;
-                ClearRoster();
-            }
+            // The same name can now be a different file (deleted and written
+            // again, or copied over). Its offset means nothing in the new one,
+            // and a new file at least as long would otherwise be read from the
+            // middle while the old room's roster stayed.
+            var id = LogFileId(fs);
+            if (_logId != null && id != null && id != _logId)
+                ResetFileState(live, "log file was replaced");
+            else if (fs.Length < _offset)
+                ResetFileState(live, "log file was truncated");   // truncated in place — start over
+            if (id != null) _logId = id;
             if (fs.Length == _offset) return;
             fs.Position = _offset;
             var block = _block ??= new byte[ReadBlockBytes];
+            long budget = live ? MaxLiveBytesPerPoll : long.MaxValue;
             int got;
-            while ((got = fs.Read(block, 0, block.Length)) > 0)
+            while (budget > 0 && (got = fs.Read(block, 0, (int)Math.Min(block.Length, budget))) > 0)
             {
                 _offset += got;
+                budget -= got;
                 ConsumeBytes(block, got, live);
             }
         }
@@ -225,32 +250,101 @@ public sealed class PresenceWatcher : IDisposable
     // for the next read.
     private void ConsumeBytes(byte[] block, int count, bool live)
     {
+        int first = 0;
+        if (_skipToNewline)
+        {
+            // Still inside a line that was too long to keep: drop it through
+            // its line break, then carry on with the next line.
+            int lf = Array.IndexOf(block, (byte)10, 0, count);
+            if (lf < 0) return;
+            _skipToNewline = false;
+            first = lf + 1;
+        }
+
         byte[] data;
-        int length;
+        int start, length;
         if (_carryBytes.Length > 0)
         {
-            data = new byte[_carryBytes.Length + count];
+            data = new byte[_carryBytes.Length + count - first];
             Buffer.BlockCopy(_carryBytes, 0, data, 0, _carryBytes.Length);
-            Buffer.BlockCopy(block, 0, data, _carryBytes.Length, count);
+            Buffer.BlockCopy(block, first, data, _carryBytes.Length, count - first);
+            start = 0;
             length = data.Length;
         }
         else
         {
             data = block;
+            start = first;
             length = count;
         }
 
-        int start = 0;
-        for (int i = 0; i < length; i++)
+        for (int i = start; i < length; i++)
         {
             if (data[i] != 10) continue;                       // LF
             int end = i;
             if (end > start && data[end - 1] == 13) end--;     // CR
-            Classify(Encoding.UTF8.GetString(data, start, end - start), live);
+            // A completed line can still be over the cap when it arrived in
+            // one block; it is not a VRChat line either way.
+            if (end - start <= MaxLineBytes)
+                Classify(Encoding.UTF8.GetString(data, start, end - start), live);
             start = i + 1;
         }
-        _carryBytes = start < length ? data[start..length] : Array.Empty<byte>();
+        if (length - start > MaxLineBytes)
+        {
+            _carryBytes = Array.Empty<byte>();
+            _skipToNewline = true;
+            SayOnce("skipping an over-long log line");
+        }
+        else
+            _carryBytes = start < length ? data[start..length] : Array.Empty<byte>();
     }
+
+    // Everything learned from a file that no longer describes this session
+    // (a new file, the same name replaced, truncated, or gone): the room,
+    // the roster, the read position. When the room held anything, the owner
+    // hears InstanceClosed, as after a dropped connection, so a session it
+    // started for someone in that room is re-judged.
+    private void ResetFileState(bool live, string? reason)
+    {
+        _offset = 0;
+        _carryBytes = Array.Empty<byte>();
+        _skipToNewline = false;
+        _logLines = 0;
+        bool hadState = _location != null || PlayerCount > 0;
+        var closed = _location ?? "";
+        _location = null;
+        CurrentWorldId = null;
+        PendingWorldName = "";
+        SelfLeftRoom = false;
+        _leftRoomAt = -1;
+        ClearRoster();
+        if (reason != null) Say(reason + " — roster cleared");
+        if (live && hadState) InstanceClosed?.Invoke(closed);
+    }
+
+    // The device and inode of an open file (fstat): a file deleted and
+    // written again under the same name — VRChat under Proton recreating
+    // its log — gets a new inode, which neither its length nor its times
+    // reliably show. Linux x86-64 only (struct stat: st_dev at offset 0,
+    // st_ino at 8; glibc exports fstat since 2.33). The Windows build reads
+    // the volume and file index instead. null where it can't be read — the
+    // length check below still catches a shorter replacement.
+    private static (ulong Volume, ulong Index)? LogFileId(FileStream fs)
+    {
+        if (!OperatingSystem.IsLinux() || System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture != System.Runtime.InteropServices.Architecture.X64) return null;
+        try
+        {
+            var st = new byte[256];   // struct stat is 144 bytes on x86-64; room to spare
+            int fd = (int)fs.SafeFileHandle.DangerousGetHandle();
+            if (fstat(fd, st) != 0) return null;
+            return (BitConverter.ToUInt64(st, 0), BitConverter.ToUInt64(st, 8));
+        }
+        catch { return null; }   // an older glibc without the fstat symbol
+    }
+
+    [System.Runtime.InteropServices.DllImport("libc.so.6", SetLastError = true)]
+    private static extern int fstat(int fd, [System.Runtime.InteropServices.Out] byte[] buf);
+
 
     private string? NewestLogFile()
     {
@@ -280,44 +374,87 @@ public sealed class PresenceWatcher : IDisposable
         // A byte-order mark can only open the file; it must not hide the
         // first line from the timestamp check.
         if (line.Length > 0 && line[0] == '\uFEFF') line = line[1..];
-        if (!TryReadStamp(line, out var when)) return;
+        if (!TryReadMessage(line, out var when, out var message)) return;
         _logLines++;
 
-        // These two are not always [Behaviour]-tagged in the wild.
-        if (line.Contains(ConnLostMark, StringComparison.Ordinal)) { OnConnectionLost(live); return; }
-
-        int mark = line.IndexOf(BehaviourMark, StringComparison.Ordinal);
-        string body = mark >= 0 ? line[(mark + BehaviourMark.Length)..].TrimStart() : "";
-
-        if (body.StartsWith("OnPlayerJoined ", StringComparison.Ordinal))
-            OnJoin(SplitIdentity(body["OnPlayerJoined ".Length..]), when, live);
-        else if (body.StartsWith("OnPlayerLeft ", StringComparison.Ordinal))
-            OnLeave(SplitIdentity(body["OnPlayerLeft ".Length..]), live);
-        // NOTE: "OnPlayerLeftRoom" exists as a bare marker — the trailing
-        // space in the prefix above is what keeps it from parsing as a
-        // player named "Room".
-        else if (body.StartsWith("OnLeftRoom", StringComparison.Ordinal))
-            SelfLeftRoom = true;
-        else if (body.StartsWith("Joining wrld_", StringComparison.Ordinal))
-            OnRoomJoin(FirstToken(body["Joining ".Length..]), live);
-        else if (body.StartsWith("Entering Room: ", StringComparison.Ordinal))
-            OnRoomEnter(body["Entering Room: ".Length..].Trim());
-        else if (line.Contains(InstanceClosedMark, StringComparison.Ordinal))
-            OnInstanceClosed(line, live);
+        // Every marker is matched at the start of the message, never
+        // anywhere in the line: a diagnostic or a world's own debug output
+        // that merely quotes "[Behaviour] OnPlayerJoined …" or "Lost
+        // connection to realtime network" mid-line is not that event.
+        if (message.StartsWith(BehaviourMark, StringComparison.Ordinal))
+        {
+            string body = message[BehaviourMark.Length..].TrimStart();
+            if (body.StartsWith("OnPlayerJoined ", StringComparison.Ordinal))
+                OnJoin(SplitIdentity(body["OnPlayerJoined ".Length..]), when, live);
+            else if (body.StartsWith("OnPlayerLeft ", StringComparison.Ordinal))
+                OnLeave(SplitIdentity(body["OnPlayerLeft ".Length..]), live);
+            // NOTE: "OnPlayerLeftRoom" exists as a bare marker — the trailing
+            // space in the prefix above is what keeps it from parsing as a
+            // player named "Room".
+            else if (body.StartsWith("OnLeftRoom", StringComparison.Ordinal))
+                OnSelfLeftRoom();
+            else if (body.StartsWith("Joining wrld_", StringComparison.Ordinal))
+                OnRoomJoin(FirstToken(body["Joining ".Length..]), live);
+            else if (body.StartsWith("Entering Room: ", StringComparison.Ordinal))
+                OnRoomEnter(body["Entering Room: ".Length..].Trim());
+            else
+                ClassifyUntagged(body, live);
+            return;
+        }
+        // Connection loss and instance close are not always [Behaviour]-
+        // tagged in the wild: bare, or behind one other "[Tag]".
+        ClassifyUntagged(SkipOneTag(message), live);
     }
 
-    // "yyyy.MM.dd HH:mm:ss" prefix; anything without it is not a log line
-    // we care about (continuation lines, stack traces, short noise).
-    private static bool TryReadStamp(string line, out DateTime when)
+    private void ClassifyUntagged(string text, bool live)
+    {
+        if (text.StartsWith(ConnLostMark, StringComparison.Ordinal))
+            OnConnectionLost(live);
+        else if (text.StartsWith(InstanceClosedMark, StringComparison.Ordinal))
+            OnInstanceClosed(FirstToken(text[InstanceClosedMark.Length..]), live);
+    }
+
+    // "[Word] rest" → "rest"; anything else unchanged.
+    private static string SkipOneTag(string s)
+    {
+        if (s.Length < 3 || s[0] != '[') return s;
+        int close = s.IndexOf(']');
+        if (close < 2) return s;
+        for (int i = 1; i < close; i++)
+            if (!char.IsAsciiLetterOrDigit(s[i]) && s[i] != '_') return s;
+        return s[(close + 1)..].TrimStart();
+    }
+
+    // "yyyy.MM.dd HH:mm:ss <level>  -  <message>" (docs/LOG_FORMAT.md).
+    // Anything else is not a log line we care about (continuation lines,
+    // stack traces, short noise). The message is what follows the dash.
+    private static bool TryReadMessage(string line, out DateTime when, out string message)
     {
         when = default;
-        return line.Length > 34 && DateTime.TryParseExact(
-            line.AsSpan(0, 19), "yyyy.MM.dd HH:mm:ss",
-            CultureInfo.InvariantCulture, DateTimeStyles.None, out when);
+        message = "";
+        if (line.Length <= 34 || !DateTime.TryParseExact(
+                line.AsSpan(0, 19), "yyyy.MM.dd HH:mm:ss",
+                CultureInfo.InvariantCulture, DateTimeStyles.None, out when))
+            return false;
+        int i = 19;
+        if (line[i] != ' ') return false;
+        while (i < line.Length && line[i] == ' ') i++;
+        int level = i;
+        while (i < line.Length && char.IsAsciiLetter(line[i])) i++;
+        if (i == level) return false;                       // no level word
+        while (i < line.Length && line[i] == ' ') i++;
+        if (i >= line.Length || line[i] != '-') return false;
+        i++;
+        while (i < line.Length && line[i] == ' ') i++;
+        message = line[i..];
+        return true;
     }
 
-    // "<display name> (usr_…)" — the id suffix is optional and must look
-    // like an id token; display names themselves may contain parentheses.
+    // "<display name> (usr_…)" — the id suffix is optional; display names
+    // themselves may contain parentheses. Only a real VRChat user id counts
+    // as the suffix ("usr_" and a GUID), so "Bob (Builder)" stays a name
+    // rather than becoming the name "Bob" with the id "Builder" — an id that
+    // could then be saved to a name-only auto-start entry.
     private static (string Name, string Uid) SplitIdentity(string s)
     {
         s = s.Trim();
@@ -327,12 +464,16 @@ public sealed class PresenceWatcher : IDisposable
             if (open > 0)
             {
                 var candidate = s[(open + 2)..^1];
-                if (candidate.Length > 0 && candidate.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-'))
+                if (IsUserId(candidate))
                     return (s[..open].Trim(), candidate);
             }
         }
         return (s, "");
     }
+
+    internal static bool IsUserId(string s) =>
+        s.Length == 4 + 36 && s.StartsWith("usr_", StringComparison.Ordinal) &&
+        Guid.TryParseExact(s.AsSpan(4), "D", out _);
 
     private static string FirstToken(string s)
     {
@@ -396,6 +537,7 @@ public sealed class PresenceWatcher : IDisposable
         int colon = location.IndexOf(':');
         CurrentWorldId = colon > 0 ? location[..colon] : location;
         SelfLeftRoom = false;
+        _leftRoomAt = -1;
         ClearRoster();
         if (live)
         {
@@ -408,19 +550,62 @@ public sealed class PresenceWatcher : IDisposable
     {
         PendingWorldName = worldName;
         SelfLeftRoom = false;
+        _leftRoomAt = -1;
         ClearRoster();
     }
 
-    private void OnInstanceClosed(string line, bool live)
+    // How long after OnLeftRoom a world join may take to show up. Hopping
+    // worlds logs the join within seconds of the leave; when none comes
+    // (quitting to the menu, a failed join, the game hanging) the old room's
+    // roster must not linger as "who is here".
+    internal const int LeftRoomGraceMs = 30_000;
+
+    private void OnSelfLeftRoom()
     {
-        int at = line.IndexOf(InstanceClosedMark, StringComparison.Ordinal);
-        var location = FirstToken(line[(at + InstanceClosedMark.Length)..]);
+        SelfLeftRoom = true;
+        // Timed from when the line is read, also at boot catch-up: a log
+        // that ends on a leave gets the same grace from the start.
+        if (_leftRoomAt < 0) _leftRoomAt = NowMs();
+    }
+
+    // Runs after every live poll.
+    private void ExpireLeftRoom()
+    {
+        if (!SelfLeftRoom || _leftRoomAt < 0 || NowMs() - _leftRoomAt < LeftRoomGraceMs) return;
+        _leftRoomAt = -1;
+        bool hadState = _location != null || PlayerCount > 0;
+        var closed = _location ?? "";
+        _location = null;
+        CurrentWorldId = null;
+        ClearRoster();
+        if (!hadState) return;
+        Say("left the room and joined no other — roster cleared");
+        InstanceClosed?.Invoke(closed);
+    }
+
+    // Only the instance the user is in matters: VRChat also logs the close
+    // of instances it merely knew of, and that must not empty this room.
+    private void OnInstanceClosed(string location, bool live)
+    {
         if (!location.StartsWith("wrld_", StringComparison.Ordinal)) return;
+        if (_location == null || InstanceKey(location) != InstanceKey(_location)) return;
+        _location = null;
+        CurrentWorldId = null;
+        ClearRoster();
         if (live)
         {
-            Say("instance closed");
+            Say("instance closed — roster cleared");
             InstanceClosed?.Invoke(location);
         }
+    }
+
+    // "wrld_…:12345~private(usr_…)~region(eu)" → "wrld_…:12345": the world
+    // and instance number name the instance; the tags after "~" may be
+    // logged differently from one line to the next.
+    private static string InstanceKey(string location)
+    {
+        int tilde = location.IndexOf('~');
+        return tilde >= 0 ? location[..tilde] : location;
     }
 
     // A dropped connection produces no leave lines — the roster is dead.
@@ -462,6 +647,8 @@ public sealed class PresenceWatcher : IDisposable
         _location = null;
         CurrentWorldId = null;
         PendingWorldName = "";
+        SelfLeftRoom = false;
+        _leftRoomAt = -1;
         ClearRoster();
         if (hadState)
         {

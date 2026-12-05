@@ -99,6 +99,15 @@ public sealed class StandaloneSttController : IDisposable
     // (or by the fallback timer), skipped entirely on a safe boot.
     private int _bootReconcileDone;
     private bool _safeBoot;
+    // Every automatic start (boot reconcile, a watched player joining, the
+    // world recheck, settings recovery) asks AutoStartAllowed first. It is
+    // closed until the host has decided what kind of boot this is — the
+    // watcher starts polling before that — and stays closed after a safe
+    // boot until the user starts captions themselves: a crash loop must
+    // need a human to press Start, whatever path would re-enter it.
+    private volatile bool _bootStateKnown;
+    private volatile bool _safeBootHold;
+    private bool AutoStartAllowed => _bootStateKnown && !_safeBootHold;
     private System.Threading.Timer? _bootFallback;
     private const int BootFallbackMs = 8000;
     private int _benchRunning;
@@ -230,6 +239,8 @@ public sealed class StandaloneSttController : IDisposable
     {
         _safeBoot = safeBootReason != null;
         _safeBootReason = safeBootReason;
+        _safeBootHold = _safeBoot;
+        _bootStateKnown = true;
         if (_safeBoot) { _bootReconcileDone = 1; return; }
         _bootFallback = new System.Threading.Timer(_ => RunBootReconcile("fallback timer"), null, BootFallbackMs, Timeout.Infinite);
     }
@@ -513,7 +524,14 @@ public sealed class StandaloneSttController : IDisposable
         bool gpu = SttTranslatePacks.Gpu.IsInstalled();
         if (_translator == null || _translator.UseGpu != gpu)
         {
-            _translator?.Dispose();
+            if (_translator is { } old)
+            {
+                // The relay may be translating with the old model right now:
+                // stop handing it work, then free it once that pass is done.
+                relay.Translator = null;
+                _translator = null;
+                ReleaseTranslatorOld(old, relay.TranslationIdleAsync());
+            }
             var translator = new LlamaTranslator(_models.PathFor(SttModelCatalog.Translation), gpu);
             if (!translator.TryLoad(out var error))
             {
@@ -605,13 +623,13 @@ public sealed class StandaloneSttController : IDisposable
     private void OnInstancePlayerJoined(string uid, string name)
     {
         BackfillFlagId(uid, name);
-        if (!_settings.AutoStartEnabled || !IsAutoFriend(uid, name)) return;
+        if (!_settings.AutoStartEnabled || !AutoStartAllowed || !IsAutoFriend(uid, name)) return;
         lock (_sessionLock)
         {
             _manualHold = false;
             if (IsRunning) return;
 
-            Start(_settings.InputDeviceIndex, _settings.Engine);
+            Start(_settings.InputDeviceIndex, _settings.Engine, automatic: true);
             if (IsRunning)
             {
                 _autoStarted = true;
@@ -714,11 +732,11 @@ public sealed class StandaloneSttController : IDisposable
     {
         lock (_sessionLock)
         {
-            if (!_settings.AutoStartEnabled || _manualHold || IsRunning) return;
+            if (!_settings.AutoStartEnabled || !AutoStartAllowed || _manualHold || IsRunning) return;
             var present = _watcher.GetCurrentPlayers().FirstOrDefault(p => IsAutoFriend(p.UserId, p.DisplayName));
             if (present == null) return;
 
-            Start(_settings.InputDeviceIndex, _settings.Engine);
+            Start(_settings.InputDeviceIndex, _settings.Engine, automatic: true);
             if (IsRunning)
             {
                 _autoStarted = true;
@@ -795,15 +813,18 @@ public sealed class StandaloneSttController : IDisposable
                         else bad.Add($"{m.DisplayName} ({f.FileName})");
                     }
                     // The Verify button's list includes the GPU pack row —
-                    // its natives and its CUDA runtime must be covered too
-                    // (install detection is size-only). Absent parts are
-                    // skipped, partial ones reported.
+                    // its natives and its CUDA runtime must be covered too (install detection
+                    // is size-only).
+                    // A pack with ANY file present is judged, not only a
+                    // complete one: a half-installed or truncated pack is
+                    // exactly what Verify must report.
+                    if (SttGpuPack.Inspect(hash: false).AnyPresent)
                     {
                         var (gok, gbad) = SttGpuPack.VerifyFiles();
                         ok += gok;
                         bad.AddRange(gbad);
                     }
-                    if (SttEnginePack.IsInstalled())
+                    if (SttEnginePack.Inspect(hash: false).AnyPresent)
                     {
                         var (eok, ebad) = SttEnginePack.VerifyFiles();
                         ok += eok;
@@ -811,7 +832,7 @@ public sealed class StandaloneSttController : IDisposable
                     }
                     foreach (var pack in new[] { SttTranslatePacks.Cpu, SttTranslatePacks.Gpu })
                     {
-                        if (!pack.IsInstalled()) continue;
+                        if (!pack.Inspect(hash: false).AnyPresent) continue;
                         var (pok, pbad) = pack.VerifyFiles();
                         ok += pok;
                         bad.AddRange(pbad);
@@ -828,17 +849,20 @@ public sealed class StandaloneSttController : IDisposable
                     lock (_sessionLock)
                     {
                         if (IsRunning) { SendState(); return; }
+                        // The user's own Start is what a safe boot waits for.
+                        _safeBootHold = false;
 
-                        int devIdx = msg["deviceIndex"]?.Value<int?>() ?? _settings.InputDeviceIndex;
+                        // The microphone is the saved one: only the selector's
+                        // own change event (sttSetInputDevice) changes it, so a
+                        // list the system renumbered can't swap it at Start.
                         var engineKind = msg["engine"]?.ToString() ?? _settings.Engine;
-                        lock (_settingsLock)
-                        {
-                            _settings.InputDeviceIndex = devIdx;
-                            _settings.InputDeviceName = ChosenDeviceName(devIdx, msg["deviceName"]?.ToString());
-                            _settings.Engine = engineKind;
-                            _settings.Save();
-                        }
-                        Start(devIdx, engineKind);
+                        if (engineKind != _settings.Engine)
+                            lock (_settingsLock)
+                            {
+                                _settings.Engine = engineKind;
+                                _settings.Save();
+                            }
+                        Start(_settings.InputDeviceIndex, engineKind);
                     }
                 });
                 break;
@@ -927,12 +951,15 @@ public sealed class StandaloneSttController : IDisposable
             // bundled clip (SttBenchmark) — the numbers a slow machine's
             // report needs, written to bench.log and the boot log too.
             case "sttRunBench":
-                if (IsRunning || _loading)
+                lock (_sessionLock)
                 {
-                    _send("toast", new { ok = false, msg = "Stop captions before running the speed check" });
-                    break;
+                    if (IsRunning || _loading)
+                    {
+                        _send("toast", new { ok = false, msg = "Stop captions before running the speed check" });
+                        break;
+                    }
+                    if (Interlocked.Exchange(ref _benchRunning, 1) != 0) break;
                 }
-                if (Interlocked.Exchange(ref _benchRunning, 1) != 0) break;
                 _send("sttBench", new { running = true, note = "starting…" });
                 _ = Task.Run(async () =>
                 {
@@ -1260,9 +1287,14 @@ public sealed class StandaloneSttController : IDisposable
             case "sttDeleteModel":
                 {
                     var id = msg["id"]?.ToString() ?? "";
-                    if (IsRunning)
+                    // Not while anything may be loading or reading these
+                    // files: a session, a model load, the speed check, or a
+                    // download (whose install moves files into place).
+                    bool downloading;
+                    lock (_downloadGate) downloading = _downloadingId != null;
+                    if (IsRunning || _loading || Volatile.Read(ref _benchRunning) != 0 || downloading)
                     {
-                        _send("toast", new { ok = false, msg = "Stop captions before deleting models" });
+                        _send("toast", new { ok = false, msg = "Stop captions, and wait for the speed check or download to finish, before deleting models" });
                         break;
                     }
                     if (id == SttEnginePack.Id)
@@ -1291,17 +1323,26 @@ public sealed class StandaloneSttController : IDisposable
         }
     }
 
-    private void Start(int deviceIndex, string engineKind)
+    private void Start(int deviceIndex, string engineKind, bool automatic = false)
     {
         lock (_sessionLock)
         {
-            StartCore(deviceIndex, engineKind);
+            StartCore(deviceIndex, engineKind, automatic);
         }
     }
 
-    private void StartCore(int deviceIndex, string engineKind)
+    private void StartCore(int deviceIndex, string engineKind, bool automatic)
     {
         Stop();
+        // The speed check loads engines of its own: a session beside it
+        // would double the native memory and skew both.
+        if (Volatile.Read(ref _benchRunning) != 0)
+        {
+            const string busy = "The speed check is running — captions can start when it finishes";
+            _send("sttState", new { running = false, error = busy });
+            _send("toast", new { ok = false, msg = busy });
+            return;
+        }
 
         var engine = BuildEngine(engineKind, out var buildError);
         if (engine == null)
@@ -1346,7 +1387,7 @@ public sealed class StandaloneSttController : IDisposable
         _loading = true;
         _loadingLabel = engine.Name;
         SendState();
-        try { StartSession(deviceIndex, engineKind, engine); }
+        try { StartSession(deviceIndex, engineKind, engine, automatic); }
         catch (Exception ex)
         {
             // Never leave the page in "Loading…" with a disabled button.
@@ -1359,12 +1400,37 @@ public sealed class StandaloneSttController : IDisposable
         finally { _loading = false; }
     }
 
-    private void StartSession(int deviceIndex, string engineKind, ISttEngine engine)
+    private void StartSession(int deviceIndex, string engineKind, ISttEngine engine, bool automatic)
     {
+        // The saved microphone must be the one captured. When it is not
+        // connected, an automatic start does not happen at all (nobody is
+        // there to notice a different mic going live); a start the user
+        // pressed uses the system default and says so.
+        var savedName = _settings.InputDeviceName;
+        int resolved = SttAudioDevices.ResolveInput(deviceIndex, savedName);
+        string? micNote = null;
+        if (!string.IsNullOrEmpty(savedName) && resolved < 0)
+        {
+            if (automatic)
+            {
+                engine.Dispose();
+                _loading = false;
+                var why = $"Captions didn't auto-start — your microphone \"{savedName}\" isn't connected. Plug it in, or pick another on the Captions screen.";
+                BootLog.Append("auto-start skipped: saved microphone not connected");
+                _send("sttState", new { running = false, error = why });
+                _send("toast", new { ok = false, msg = why });
+                return;
+            }
+            micNote = $"Your microphone \"{savedName}\" isn't connected — captions use the system default microphone.";
+        }
+
         _service = new SttService();
         _service.OnLog += RouteSttLog;
         _service.OnPass += OnPass;
         _service.OnPartial += (committed, pending) => _send("sttPartial", new { committed, pending });
+        // The final pass is the authoritative text (it can add or correct
+        // words the partials had): the page shows it, as VRChat does.
+        _service.OnFinal += text => _send("sttFinal", new { text });
         _service.OnSpeechActive += active => _send("sttSpeech", new { active });
         var mine = _service;
         _service.OnSessionFailed += reason =>
@@ -1374,9 +1440,13 @@ public sealed class StandaloneSttController : IDisposable
             // captioning silence forever. A session that has since replaced
             // this one is not ours to stop; an auto-started one is re-armed
             // so the presence recheck brings captions back once it can.
-            lock (_sessionLock) { if (!ReferenceEquals(_service, mine)) return; }
-            bool wasAuto = _autoStarted;
-            Stop();
+            bool wasAuto;
+            lock (_sessionLock)
+            {
+                if (!ReferenceEquals(_service, mine)) return;
+                wasAuto = _autoStarted;
+                Stop();
+            }
             _send("toast", new { ok = false, msg = $"Captions stopped — {reason}" });
             if (wasAuto && _settings.AutoStartEnabled)
             {
@@ -1411,7 +1481,6 @@ public sealed class StandaloneSttController : IDisposable
             }
         }
 
-        int resolved = SttAudioDevices.ResolveInput(deviceIndex, _settings.InputDeviceName);
         var tier = SttHardwareTier.Detect();
         bool fastHardware = tier is SttTier.Gpu or SttTier.CpuHigh;
         // The monitor is in place before the first pass can report to it.
@@ -1421,8 +1490,11 @@ public sealed class StandaloneSttController : IDisposable
         _paceBehindLogged = false;
         if (!_service.Start(resolved, engine, out var error, fastHardware))
         {
-            _relay.Dispose();
+            var relay = _relay;
+            relay.Dispose();
             _relay = null;
+            ReleaseTranslatorAfter(relay.TranslationsDone);
+            try { _service.Dispose(); } catch (Exception ex) { ErrorLog.WriteEntry("StartSession.Cleanup", ex); }
             _service = null;
             _send("sttState", new { running = false, error });
             _send("toast", new { ok = false, msg = error });
@@ -1434,6 +1506,7 @@ public sealed class StandaloneSttController : IDisposable
         _lastMemoryLoggedAt = _sessionStartedAt;
         BootSentinel.Mark(BootSentinel.PhaseCaptions);   // a crash from here on is a crash DURING captions
         SendState();
+        if (micNote != null) _send("toast", new { ok = false, msg = micNote });
 
         // Whisper on the CPU: say so at once, with the one-click fix for
         // this machine, instead of letting the first sentence feel broken —
@@ -1464,13 +1537,16 @@ public sealed class StandaloneSttController : IDisposable
                                $"{_pace.Summary()} — {_service.EngineName}; {MemoryLine()}");
             // The chatbox is cleared FIRST: stopping the service can wait
             // on a recognition pass in flight (seconds on a slow CPU), and
-            // a SIGTERM's hard-exit backstop must not fire before the
-            // in-game text and the typing indicator are gone.
-            _relay?.Dispose();
+            // a SIGTERM's hard-exit backstop in that window must not
+            // leave the in-game text and the typing indicator behind.
+            var relay = _relay;
+            relay?.Dispose();
             _relay = null;
             _service?.Stop();
-            _translator?.Dispose();   // 1 GB of weights: not kept between sessions
-            _translator = null;
+            // 1 GB of weights: not kept between sessions — but freed only
+            // once the relay's translation worker has finished, so a native
+            // model is never disposed under a running inference.
+            ReleaseTranslatorAfter(relay?.TranslationsDone);
             _service?.Dispose();
             _service = null;
             BootSentinel.Mark(BootSentinel.PhaseWindow);
@@ -1478,6 +1554,26 @@ public sealed class StandaloneSttController : IDisposable
             _meterPct = -1;
             _send("sttMeter", new { level = 0f });
         }
+    }
+
+    private static void ReleaseTranslatorOld(LlamaTranslator old, Task idle) =>
+        idle.ContinueWith(_ =>
+        {
+            try { old.Dispose(); }
+            catch (Exception ex) { ErrorLog.WriteEntry("Translate.Dispose", ex); }
+        }, TaskScheduler.Default);
+
+    private void ReleaseTranslatorAfter(Task? done)
+    {
+        var tr = _translator;
+        _translator = null;
+        if (tr == null) return;
+        if (done == null || done.IsCompleted) { tr.Dispose(); return; }
+        done.ContinueWith(_ =>
+        {
+            try { tr.Dispose(); }
+            catch (Exception ex) { ErrorLog.WriteEntry("Translate.Dispose", ex); }
+        }, TaskScheduler.Default);
     }
 
     // Settings files from old releases may name the retired "vosk"
@@ -1534,27 +1630,11 @@ public sealed class StandaloneSttController : IDisposable
         return list;
     }
 
-    private string? FindWhisperModel()
-    {
-        var dir = SttPaths.ModelDir;
-
-        if (!string.IsNullOrEmpty(_settings.WhisperModel))
-        {
-            // The setting comes from an editable/importable file — keep it a
-            // bare file name so it can never point outside the model dir.
-            var chosen = Path.Combine(dir, Path.GetFileName(_settings.WhisperModel));
-            if (File.Exists(chosen)) return chosen;
-        }
-
-        var recommended = SttModelCatalog.Find(RecommendedModelId());
-        if (recommended != null && _models.IsInstalled(recommended)) return _models.PathFor(recommended);
-
-        if (!Directory.Exists(dir)) return null;
-        return Directory.EnumerateFiles(dir, "ggml-*.bin")
-            .Where(f => !f.Contains("silero", StringComparison.OrdinalIgnoreCase))
-            .OrderBy(f => new FileInfo(f).Length)
-            .FirstOrDefault();
-    }
+    // The chosen model, else the recommended one, else the smallest other —
+    // a catalog model only when it has its catalog size (a truncated
+    // download is never loaded); a custom ggml file is taken as it is.
+    private string? FindWhisperModel() =>
+        _models.ResolveWhisperModel(_settings.WhisperModel, RecommendedModelId());
 
     // The lowest hardware tier has no recommendation of its own — map it
     // to the smallest quantized model (tiny.en-q5, 32 MB).
@@ -1633,7 +1713,12 @@ public sealed class StandaloneSttController : IDisposable
         _send("sttDevices", new
         {
             devices,
-            savedIndex = _settings.InputDeviceIndex,
+            // Where the saved microphone is NOW (PipeWire renumbers devices
+            // as they come and go); -1 with savedMissing when it is gone.
+            savedIndex = SttAudioDevices.ResolveAmong(devices, _settings.InputDeviceIndex, _settings.InputDeviceName),
+            savedMissing = !string.IsNullOrEmpty(_settings.InputDeviceName) &&
+                           SttAudioDevices.ResolveAmong(devices, _settings.InputDeviceIndex, _settings.InputDeviceName) < 0
+                ? _settings.InputDeviceName : "",
             engine = _settings.Engine,
             intervalMs = _settings.IntervalMs,
             typingIndicator = _settings.TypingIndicator,
@@ -1969,17 +2054,22 @@ public sealed class StandaloneSttController : IDisposable
         _provisionalRecheck?.Dispose();
         _bootFallback?.Dispose();
         _startupUpdateCheck?.Dispose();
-        _translator?.Dispose();
-        _translator = null;
+        // The translator is freed by Stop(), after the relay's worker.
         // Wait out any in-flight timer ticks before Stop() nulls _service.
         using (var done = new ManualResetEvent(false))
             if (_meterTimer.Dispose(done)) done.WaitOne(1000);
         using (var done = new ManualResetEvent(false))
             if (_autoRecheck.Dispose(done)) done.WaitOne(1000);
+        var relay = _relay;
         Stop();
+        // The process is about to end: give a translation in flight a
+        // moment to finish so the model is freed cleanly, not under it.
+        try { relay?.TranslationsDone.Wait(3000); } catch { }
         // Settings changed while the file was "momentarily invisible" would
         // otherwise be lost on a quick quit.
         lock (_settingsLock)
-            if (SttSettings.ProvisionalDefaults) _settings.GiveUpProvisional();
+            // Never flushes defaults over a profile that may yet reappear:
+            // only what the user explicitly changed is kept for next time.
+            if (SttSettings.ProvisionalDefaults) _settings.KeepProvisionalChangesAtExit();
     }
 }

@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.IO.Compression;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
@@ -147,7 +146,29 @@ public static class SttGpuPack
     // The system provides a CUDA 13 runtime (never answered by loading
     // anything — see LinuxHost.LibraryPresent).
     public static bool SystemRuntimePresent() =>
-        !OperatingSystem.IsLinux() || CudaRuntimeLibraries.All(LinuxHost.LibraryPresent);
+        !OperatingSystem.IsLinux() || SystemRuntimeDir() != null;
+
+    // The one folder a system-wide runtime is taken from: the first folder,
+    // among those the loader knows these libraries in, that holds every
+    // one of them. Libraries are never mixed from different folders (two
+    // CUDA toolkits, or a stray copy of one library somewhere the loader
+    // looks first, cannot make a patchwork runtime). Codex audit C3.
+    internal static string? FindRuntimeDir(IEnumerable<string> dirs, IReadOnlyList<string> names)
+    {
+        foreach (var dir in dirs)
+        {
+            try
+            {
+                if (names.All(n => File.Exists(Path.Combine(dir, n)))) return dir;
+            }
+            catch { /* a malformed entry */ }
+        }
+        return null;
+    }
+
+    public static string? SystemRuntimeDir() =>
+        FindRuntimeDir(CudaRuntimeLibraries.Select(LinuxHost.LibraryPath).Where(p => p != null)
+            .Select(p => Path.GetDirectoryName(p!)!).Distinct(StringComparer.Ordinal), CudaRuntimeLibraries);
 
     // Can libggml-cuda's runtime dependencies be satisfied right now?
     public static bool CudaRuntimePresent() => BundledRuntimeInstalled() || SystemRuntimePresent();
@@ -238,9 +259,10 @@ public static class SttGpuPack
         // entry does not. Missing altogether is reported by Status(), not here.
         var driver = LinuxHost.LibraryPath("libcuda.so.1");
         if (driver != null && NativeLibrary.TryLoad(driver, out var driverHandle)) Handles.Add(driverHandle);
+        var runtimeDir = bundled ? InstallDir : SystemRuntimeDir();
         foreach (var name in RuntimeLoadOrder)
         {
-            var path = bundled ? Path.Combine(InstallDir, name) : LinuxHost.LibraryPath(name);
+            var path = runtimeDir == null ? null : Path.Combine(runtimeDir, name);
             if (path != null && NativeLibrary.TryLoad(path, out var handle))
             {
                 Handles.Add(handle);
@@ -251,7 +273,7 @@ public static class SttGpuPack
             ErrorLog.WriteNote("SttGpuPack.PreloadRuntime", RuntimeStatus);
             return;
         }
-        RuntimeStatus = bundled ? "bundled CUDA 13 runtime loaded" : "system CUDA 13 runtime loaded";
+        RuntimeStatus = bundled ? "bundled CUDA 13 runtime loaded" : $"system CUDA 13 runtime loaded ({runtimeDir})";
         ArmedAtStartup = true;
     }
 
@@ -277,24 +299,76 @@ public static class SttGpuPack
         try
         {
             Directory.CreateDirectory(InstallDir);
-            // The parts are staged one at a time in the install folder (never
-            // /tmp — see FetchPartAsync) and each is deleted once extracted;
-            // bytes a previous attempt already staged count.
-            long staging = plan.Max(p => p.Size - StagedBytes(p));
-            SttDownload.EnsureFreeSpace(InstallDir, staging + plan.Sum(p => p.ExtractedBytes) + 64_000_000);
+            // The archives are fetched one at a time in the install folder
+            // (never /tmp — see FetchPartAsync) and each is deleted once its
+            // files are staged; bytes a previous attempt already fetched
+            // count. The staged files of every part wait together until the
+            // generation is moved into place.
+            long archive = plan.Max(p => p.Size - StagedBytes(p));
+            SttDownload.EnsureFreeSpace(InstallDir, archive + plan.Sum(p => p.ExtractedBytes) + 64_000_000);
         }
         catch (Exception ex)
         {
             return (false, $"GPU pack: {ex.Message}");
         }
+        // Every part of the plan is fetched and its files extracted and
+        // verified in the staging folder first; only when all of them are
+        // there is the generation moved into the loader's folder, together
+        // (PackStaging.Commit). Until then the folder holds the previous
+        // good build or nothing — a cancelled cuBLAS download can no longer
+        // leave new natives next to a missing runtime. Parts already staged
+        // and still verifying by an earlier attempt are not fetched again.
+        var staging = StagingDir;
+        var generation = new List<(string Staged, string Final)>();
         foreach (var part in plan)
         {
             long offset = done;
-            var (ok, error) = await FetchPartAsync(part, received => onProgress(offset + received, total), ct);
+            if (StagedPart(part, staging) is { } already)
+            {
+                generation.AddRange(already);
+                done += part.Size;
+                onProgress(done, total);
+                continue;
+            }
+            var (ok, error) = await FetchPartAsync(part, staging, generation, received => onProgress(offset + received, total), ct);
             if (!ok) return (false, error);
             done += part.Size;
         }
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            PackStaging.Commit(generation);
+        }
+        catch (OperationCanceledException)
+        {
+            PackStaging.TryDeleteDir(staging);
+            return (false, "download cancelled");
+        }
+        catch (Exception ex)
+        {
+            return (false, $"GPU pack: the verified files could not be put in place — {ex.Message}; nothing was changed");
+        }
+        PackStaging.TryDeleteDir(staging);
         return (true, null);
+    }
+
+    private static string StagingDir => PackStaging.StagingDir(PackStaging.Root, Id);
+
+    private static IEnumerable<(string Entry, PackStaging.PinnedFile File)> Pinned(PackPart part) =>
+        part.Files.Select(f => (f.Entry, new PackStaging.PinnedFile(f.Name, Path.Combine(InstallDir, f.Name), f.Size, f.Sha256)));
+
+    // The staged files of a part an earlier attempt extracted, when every
+    // one of them still matches its pin; null otherwise.
+    private static List<(string Staged, string Final)>? StagedPart(PackPart part, string staging)
+    {
+        var pairs = new List<(string, string)>();
+        foreach (var (_, file) in Pinned(part))
+        {
+            var staged = PackStaging.StagedPathFor(staging, PackStaging.Root, file.FinalPath);
+            if (PackStaging.Check(staged, file.Size, file.Sha256, hash: true) != PackFileState.Ok) return null;
+            pairs.Add((staged, file.FinalPath));
+        }
+        return pairs;
     }
 
     // The archive is staged in the install folder itself, not /tmp: on
@@ -310,8 +384,13 @@ public static class SttGpuPack
         return 0;
     }
 
+    // Downloads one part's archive (resumable), checks it, and extracts its
+    // files into the staging folder, verified (PackStaging.ExtractVerified);
+    // the archive goes once its files are staged. Nothing reaches the
+    // loader's folder here.
     private static async Task<(bool Ok, string? Error)> FetchPartAsync(
-        PackPart part, Action<long> onProgress, CancellationToken ct)
+        PackPart part, string staging, List<(string Staged, string Final)> generation,
+        Action<long> onProgress, CancellationToken ct)
     {
         var temp = StagedPath(part);
         bool keepTemp = false;
@@ -326,32 +405,20 @@ public static class SttGpuPack
                     return (false, $"GPU pack ({part.Label}): package SHA-256 mismatch — download corrupt or source changed");
             }
 
-            using (var zip = ZipFile.OpenRead(temp))
-            {
-                foreach (var file in part.Files)
-                {
-                    ct.ThrowIfCancellationRequested();
-                    var entry = zip.GetEntry(file.Entry);
-                    if (entry == null)
-                        return (false, $"GPU pack ({part.Label}): {file.Name} missing from the package");
-
-                    var partial = Path.Combine(InstallDir, file.Name + ".partial");
-                    entry.ExtractToFile(partial, overwrite: true);
-
-                    if (new FileInfo(partial).Length != file.Size ||
-                        SttModelManager.ComputeSha256(partial) != file.Sha256)
-                    {
-                        File.Delete(partial);
-                        return (false, $"GPU pack ({part.Label}): {file.Name} failed verification");
-                    }
-                    File.Move(partial, Path.Combine(InstallDir, file.Name), overwrite: true);
-                }
-            }
+            var problem = PackStaging.ExtractVerified(temp, Pinned(part), staging, PackStaging.Root, generation, ct);
+            if (problem != null) return (false, $"GPU pack ({part.Label}): {problem}");
             return (true, null);
         }
         catch (OperationCanceledException)
         {
+            PackStaging.TryDeleteDir(staging);
             return (false, "download cancelled");
+        }
+        catch (InvalidDataException ex)
+        {
+            // The server sent more than the archive can be (or the archive
+            // itself is unreadable): not resumable.
+            return (false, $"GPU pack ({part.Label}): download failed — {ex.Message}");
         }
         catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable)
         {
@@ -370,27 +437,33 @@ public static class SttGpuPack
         }
     }
 
-    // Re-hash every installed pack file against the pinned hashes — the
-    // Verify action's coverage of the natives (install detection is
-    // size-only). A part that is absent altogether is not the user's problem
-    // (a system runtime stands in for it); a part with any file present must
-    // be whole.
-    public static (int Ok, List<string> Bad) VerifyFiles()
+    // File by file, the pack as it is on disk (hash=false: presence and
+    // size only). The whisper.cpp natives always count. A runtime part that
+    // is absent altogether is left out when a system runtime stands in for
+    // it; a runtime part with any file present must be whole, and with no
+    // system runtime the bundled one is needed, so its files count.
+    public static PackReport Inspect(bool hash = true) => Inspect(SystemRuntimePresent(), hash);
+
+    internal static PackReport Inspect(bool systemRuntime, bool hash)
     {
-        int ok = 0;
-        var bad = new List<string>();
+        var files = new List<PackStaging.PinnedFile>();
         foreach (var part in Parts)
         {
-            if (!part.Files.Any(f => File.Exists(Path.Combine(InstallDir, f.Name)))) continue;
-            foreach (var f in part.Files)
-            {
-                var path = Path.Combine(InstallDir, f.Name);
-                if (File.Exists(path) && new FileInfo(path).Length == f.Size &&
-                    SttModelManager.ComputeSha256(path) == f.Sha256) ok++;
-                else bad.Add($"GPU acceleration ({f.Name})");
-            }
+            var pinned = Pinned(part).Select(p => p.File).ToList();
+            bool anyPresent = pinned.Any(f => File.Exists(f.FinalPath));
+            if (part.Runtime && systemRuntime && !anyPresent) continue;
+            files.AddRange(pinned);
         }
-        return (ok, bad);
+        return PackStaging.Inspect(Id, "GPU acceleration", files, hash);
+    }
+
+    // Re-hash every installed pack file against the pinned hashes — the
+    // Verify action's coverage of the natives (install detection is
+    // size-only). Reports a partly present pack's missing files too.
+    public static (int Ok, List<string> Bad) VerifyFiles()
+    {
+        var report = Inspect(hash: true);
+        return (report.Files.Count(f => f.State == PackFileState.Ok), report.ProblemLines.ToList());
     }
 
     // Removes every pack file, any staged or half-extracted leftover, and the
@@ -399,13 +472,14 @@ public static class SttGpuPack
     {
         try
         {
+            PackStaging.TryDeleteDir(StagingDir);
             if (!Directory.Exists(InstallDir)) return true;
             foreach (var f in Parts.SelectMany(p => p.Files))
             {
                 var path = Path.Combine(InstallDir, f.Name);
                 if (File.Exists(path)) File.Delete(path);
             }
-            foreach (var pattern in new[] { "*.partial", "*.download" })
+            foreach (var pattern in new[] { "*.partial", "*.download", "*" + PackStaging.AsideSuffix })
                 foreach (var stray in Directory.EnumerateFiles(InstallDir, pattern)) File.Delete(stray);
             if (!Directory.EnumerateFileSystemEntries(InstallDir).Any()) Directory.Delete(InstallDir);
             return true;

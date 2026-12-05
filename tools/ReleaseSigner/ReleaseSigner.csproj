@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The publisher's side of signed updates (see src/Chatterbox/ReleaseManifest.cs):
+       makes the key pair once, and signs each release file in build.sh.
+       The private key lives outside the repository. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net9.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RollForward>latestMajor</RollForward>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\..\src\Chatterbox\ReleaseManifest.cs" Link="ReleaseManifest.cs" />
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
+  </ItemGroup>
+</Project>

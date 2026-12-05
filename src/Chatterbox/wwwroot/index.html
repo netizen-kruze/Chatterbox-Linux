@@ -2,6 +2,10 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<!-- Only the app's own files run here: no inline or remote script, no
+     network, no frames, no forms. (file: because the UI is loaded from
+     the extracted folder; inline style attributes are used by the markup.) -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; style-src 'self' file: 'unsafe-inline'; font-src 'self' file:; img-src 'self' file: data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
 <title>Chatterbox</title>
 <link rel="stylesheet" href="fonts.css">
 <link rel="stylesheet" href="app.css">

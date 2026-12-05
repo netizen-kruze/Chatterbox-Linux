@@ -35,9 +35,33 @@ public static class ErrorLog
                 Directory.CreateDirectory(Path.GetDirectoryName(path)!);
                 if (new FileInfo(path) is { Exists: true, Length: > MaxBytes })
                     File.Move(path, path + ".1", overwrite: true);
-                File.AppendAllText(path, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {line}" + Environment.NewLine);
+                File.AppendAllText(path, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {RedactPaths(line)}" + Environment.NewLine);
             }
         }
         catch { /* error logging must never throw */ }
+    }
+
+    // Logs are what users attach to a bug report. The home folder
+    // (/home/<name>) names the account, so it is written as ~ wherever it
+    // appears, and only as a whole path segment (/home/alex never eats
+    // /home/alexander). The Windows build writes %USERPROFILE% instead.
+    // Tests set ProfileOverride.
+    internal static string? ProfileOverride { get; set; }
+
+    public static string RedactedProfile => OperatingSystem.IsWindows() ? "%USERPROFILE%" : "~";
+
+    public static string RedactPaths(string? text)
+    {
+        if (string.IsNullOrEmpty(text)) return text ?? "";
+        string profile;
+        try { profile = ProfileOverride ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile); }
+        catch { return text; }
+        profile = profile.TrimEnd('\\', '/');
+        if (profile.Length < 4) return text;   // never something as broad as "C:\"
+        foreach (var form in new[] { profile, profile.Replace('\\', '/') })
+            text = System.Text.RegularExpressions.Regex.Replace(text,
+                System.Text.RegularExpressions.Regex.Escape(form) + @"(?![\w.\-])", RedactedProfile,
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+        return text;
     }
 }

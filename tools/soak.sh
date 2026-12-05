@@ -45,7 +45,7 @@ try:
 except Exception:
     s = {}
 s["AutoStartEnabled"] = True
-s["AutoStartFriends"] = [{"Id": "usr_soak-0000-0000-0000-000000000001", "Name": "SoakTestPlayer"}]
+s["AutoStartFriends"] = [{"Id": "usr_50a40000-0000-4000-8000-000000000001", "Name": "SoakTestPlayer"}]
 if engine:
     s["Engine"] = engine
 json.dump(s, open(dst, "w"), indent=2)
@@ -55,7 +55,7 @@ STAMP="$(date '+%Y.%m.%d %H:%M:%S')"
 cat > "$LOGS/output_log_2026-01-01_00-00-00.txt" <<LOG
 $STAMP Log        -  [Behaviour] Joining wrld_soak-0000-0000-0000-000000000001:1~private(usr_me)~region(us)
 $STAMP Log        -  [Behaviour] Entering Room: Soak Test World
-$STAMP Log        -  [Behaviour] OnPlayerJoined SoakTestPlayer (usr_soak-0000-0000-0000-000000000001)
+$STAMP Log        -  [Behaviour] OnPlayerJoined SoakTestPlayer (usr_50a40000-0000-4000-8000-000000000001)
 LOG
 
 echo "==> Soaking $EXE for $MINUTES min (data: $DATA)"

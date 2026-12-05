@@ -38,10 +38,21 @@ public sealed class SherpaOnnxEngine : ISttEngine
         _biasTerms = System.Linq.Enumerable.ToArray(terms);
     }
 
+    // The bias terms are player names: the file that hands them to the
+    // native recognizer lives only as long as the engine that uses it.
+    internal static string HotwordsPath => Path.Combine(SttPaths.DataDir, "hotwords.txt");
+
+    private static void DeleteHotwords()
+    {
+        try { if (File.Exists(HotwordsPath)) File.Delete(HotwordsPath); } catch { }
+    }
+
     public bool TryLoad(out string? error)
     {
         error = null;
         if (_recognizer != null) return true;
+        // One left by a run that crashed, or by a session with name boost on.
+        if (_biasTerms is not { Length: > 0 }) DeleteHotwords();
 
         foreach (var file in new[] { "encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt" })
         {
@@ -68,8 +79,9 @@ public sealed class SherpaOnnxEngine : ISttEngine
             {
                 try
                 {
-                    // One file, overwritten per load — never a growing /tmp.
-                    var hotwordsPath = Path.Combine(SttPaths.DataDir, "hotwords.txt");
+                    // One file, overwritten per load and deleted with the
+                    // engine (Dispose) — never a growing temp folder.
+                    var hotwordsPath = HotwordsPath;
                     Directory.CreateDirectory(SttPaths.DataDir);
                     File.WriteAllLines(hotwordsPath, _biasTerms);
                     var biased = config;
@@ -83,6 +95,7 @@ public sealed class SherpaOnnxEngine : ISttEngine
                 catch
                 {
                     _recognizer = null; // fall through to the plain load
+                    DeleteHotwords();
                     config.DecodingMethod = "greedy_search";
                     config.HotwordsFile = "";
                 }
@@ -166,7 +179,9 @@ public sealed class SherpaOnnxEngine : ISttEngine
 
     public void Dispose()
     {
+        bool hadHotwords = _biasTerms is { Length: > 0 };
         _recognizer?.Dispose();
         _recognizer = null;
+        if (hadHotwords) DeleteHotwords();
     }
 }

@@ -75,4 +75,22 @@ public class RollingChatboxBufferTests
         Assert.Equal("it's \"quoted\" - so... done", RollingChatboxBuffer.NormalizePunctuation("it’s “quoted” — so… done"));
         Assert.Equal("plain", RollingChatboxBuffer.NormalizePunctuation("plain"));
     }
+
+    [Fact]
+    public void ControlCharactersNeverReachTheWindow()
+    {
+        var b = new RollingChatboxBuffer(144);
+        b.CommitUtterance("hello\0world\u0007!");
+        Assert.Equal("hello world !", b.Window);
+    }
+
+    [Fact]
+    public void AnOverlongWordsTailNeverStartsInsideASurrogatePair()
+    {
+        var b = new RollingChatboxBuffer(10);
+        b.CommitUtterance("\U0001F600" + new string('y', 9));    // 11 UTF-16 units, one word
+        var w = b.Window;
+        Assert.True(w.Length <= 10);
+        Assert.False(char.IsLowSurrogate(w[0]));
+    }
 }

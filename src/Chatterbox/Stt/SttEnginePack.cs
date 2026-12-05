@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.IO.Compression;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
@@ -78,24 +77,31 @@ public static class SttEnginePack
         }
         catch (Exception ex) { ErrorLog.WriteEntry("SttEnginePack.RegisterNativeResolver", ex); }
     }
+    // The pinned files as PackStaging sees them.
+    private static IEnumerable<(string Entry, PackStaging.PinnedFile File)> Pinned() =>
+        Files.Select(f => (ArchivePrefix + f.Name, new PackStaging.PinnedFile(f.Name, Path.Combine(InstallDir, f.Name), f.Size, f.Sha256)));
 
     // (receivedBytes, totalBytes) progress against the nupkg download.
     // The archive is staged in the install folder itself, beside what it
     // unpacks into. A network failure keeps the staged file so the next
     // attempt resumes it (SttDownload.ResumableDownloadAsync); a bad hash, a
     // cancel or a source that changed (the server refuses the resume: 416)
-    // drops it, and Delete removes a leftover.
+    // drops it, and Delete removes a leftover. The libraries are extracted
+    // and verified in a staging folder and moved into place together
+    // (PackStaging): a failed install leaves the previous pair or none.
     private static string StagedPath => Path.Combine(InstallDir, Id + ".download");
 
     public static async Task<(bool Ok, string? Error)> DownloadAsync(
         Action<long, long> onProgress, CancellationToken ct = default)
     {
         var tempNupkg = StagedPath;
+        var staging = PackStaging.StagingDir(PackStaging.Root, Id);
         // A folder that cannot be made or a full drive is not a download
         // failure: nothing was fetched, so no "retry continues" promise.
         try
         {
             Directory.CreateDirectory(InstallDir);
+            PackStaging.TryDeleteDir(staging);
             long have = 0;
             try { if (new FileInfo(tempNupkg) is { Exists: true } fi && fi.Length < NupkgSizeBytes) have = fi.Length; } catch { }
             // The rest of the archive, the unpacked libraries, and headroom.
@@ -117,27 +123,11 @@ public static class SttEnginePack
                     return (false, "Engine pack: package SHA-256 mismatch — download corrupt or source changed");
             }
 
-            using (var zip = ZipFile.OpenRead(tempNupkg))
-            {
-                foreach (var file in Files)
-                {
-                    ct.ThrowIfCancellationRequested();
-                    var entry = zip.GetEntry(ArchivePrefix + file.Name);
-                    if (entry == null)
-                        return (false, $"Engine pack: {file.Name} missing from the package");
-
-                    var partial = Path.Combine(InstallDir, file.Name + ".partial");
-                    entry.ExtractToFile(partial, overwrite: true);
-
-                    if (new FileInfo(partial).Length != file.Size ||
-                        SttModelManager.ComputeSha256(partial) != file.Sha256)
-                    {
-                        File.Delete(partial);
-                        return (false, $"Engine pack: {file.Name} failed verification");
-                    }
-                    File.Move(partial, Path.Combine(InstallDir, file.Name), overwrite: true);
-                }
-            }
+            var generation = new List<(string Staged, string Final)>();
+            var problem = PackStaging.ExtractVerified(tempNupkg, Pinned(), staging, PackStaging.Root, generation, ct);
+            if (problem != null) return (false, $"Engine pack: {problem}");
+            ct.ThrowIfCancellationRequested();
+            PackStaging.Commit(generation);
             return (true, null);
         }
         catch (OperationCanceledException)
@@ -150,6 +140,11 @@ public static class SttEnginePack
             // never be continued, so it goes and the next try starts clean.
             return (false, "Engine pack: download failed — the source changed; retry to download it afresh");
         }
+        catch (InvalidDataException ex)
+        {
+            // The server sent more than the package can be: not resumable.
+            return (false, $"Engine pack: download failed — {ex.Message}");
+        }
         catch (Exception ex)
         {
             keepTemp = true;
@@ -158,22 +153,19 @@ public static class SttEnginePack
         finally
         {
             try { if (!keepTemp && File.Exists(tempNupkg)) File.Delete(tempNupkg); } catch { }
+            PackStaging.TryDeleteDir(staging);
         }
     }
+
+    // File by file, what is on disk. hash=false: presence and size only.
+    public static PackReport Inspect(bool hash = true) =>
+        PackStaging.Inspect(Id, "Parakeet engine", Pinned().Select(p => p.File), hash);
 
     // Re-hash installed files against the pins (the Verify action's coverage).
     public static (int Ok, List<string> Bad) VerifyFiles()
     {
-        int ok = 0;
-        var bad = new List<string>();
-        foreach (var f in Files)
-        {
-            var path = Path.Combine(InstallDir, f.Name);
-            if (File.Exists(path) && new FileInfo(path).Length == f.Size &&
-                SttModelManager.ComputeSha256(path) == f.Sha256) ok++;
-            else bad.Add($"Parakeet engine ({f.Name})");
-        }
-        return (ok, bad);
+        var report = Inspect(hash: true);
+        return (report.Files.Count(f => f.State == PackFileState.Ok), report.ProblemLines.ToList());
     }
 
     public static bool Delete()

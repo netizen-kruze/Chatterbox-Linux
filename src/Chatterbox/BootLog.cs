@@ -38,7 +38,7 @@ public static class BootLog
                 $"version:        {version}",
                 $"machine:        {machine}",
                 $"exe:            {Environment.ProcessPath}",
-                $"args:           {(args.Length == 0 ? "(none)" : string.Join(" ", args))}",
+                $"args:           {DescribeArgs(args)}",
                 $"run before:     {(SttSettings.HasRunBefore() ? "yes" : "no")} (marker file)",
                 $"data folder:    {Dir} — {(entries < 0 ? "NOT listable" : entries + " entries visible")} at boot",
                 $"settings from:  {SttSettings.LastLoadSource}" + (SttSettings.LastLoadWaitMs > 300 ? $" (waited {SttSettings.LastLoadWaitMs} ms)" : ""),
@@ -52,16 +52,46 @@ public static class BootLog
             };
             lock (Gate)
             {
-                File.WriteAllLines(Path.Combine(Dir, "last_boot.log"), lines.Concat(_early ?? Enumerable.Empty<string>()));
+                File.WriteAllLines(Path.Combine(Dir, "last_boot.log"),
+                    lines.Select(ErrorLog.RedactPaths).Concat(_early ?? Enumerable.Empty<string>()));
                 _early = null;
             }
         }
         catch { /* diagnostics must never affect startup */ }
     }
 
+    // The startup arguments as the log shows them: the app's own switches
+    // as given, path values with the profile folder redacted, and anything
+    // else (the game's command line in Steam wrapper mode) only counted —
+    // it can carry account-specific paths and tokens.
+    private static readonly string[] PathFlags = { "--data-dir", "--vrchat-log-dir", "--capture-command" };
+    private static readonly string[] KeptValueFlags = { "--update-url", "--after" };
+    private static readonly string[] KnownSwitches = { "--assume-vrchat-running", Program.ExitWithVrchatFlag };
+
+    internal static string DescribeArgs(string[] args)
+    {
+        if (args.Length == 0) return "(none)";
+        var shown = new List<string>();
+        int other = 0;
+        for (int i = 0; i < args.Length; i++)
+        {
+            var a = args[i];
+            if (KnownSwitches.Contains(a)) shown.Add(a);
+            else if (PathFlags.Contains(a) && i + 1 < args.Length) { shown.Add(a); shown.Add(ErrorLog.RedactPaths(args[++i])); }
+            else if (KeptValueFlags.Contains(a) && i + 1 < args.Length) { shown.Add(a); shown.Add(args[++i]); }
+            // Steam wrapper mode: the game's command line opens with Steam's
+            // launch helper (an absolute path) or the game's exe.
+            else if (i == 0 && (a.StartsWith('/') || a.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)))
+                shown.Add("(game command: " + Path.GetFileName(a.Replace('\\', '/')) + ")");
+            else other++;
+        }
+        if (other > 0) shown.Add($"(+{other} other argument{(other == 1 ? "" : "s")}, not logged)");
+        return string.Join(" ", shown);
+    }
+
     public static void Append(string line)
     {
-        var stamped = $"{DateTime.Now:HH:mm:ss} {line}";
+        var stamped = $"{DateTime.Now:HH:mm:ss} {ErrorLog.RedactPaths(line)}";
         try
         {
             lock (Gate)

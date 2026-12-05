@@ -38,7 +38,8 @@ mkdir -p "$DATA" "$LOGS"
 cat > "$DATA/stt_settings.json" <<'JSON'
 {
   "AutoStartEnabled": true,
-  "AutoStartFriends": [ { "Id": "usr_smoke-0000-0000-0000-000000000001", "Name": "SmokeTestPlayer" } ]
+  "CheckUpdatesAtStartup": false,
+  "AutoStartFriends": [ { "Id": "usr_5a0be000-0000-4000-8000-000000000001", "Name": "SmokeTestPlayer" } ]
 }
 JSON
 
@@ -47,7 +48,7 @@ STAMP="$(date '+%Y.%m.%d %H:%M:%S')"
 cat > "$LOGS/output_log_2026-01-01_00-00-00.txt" <<LOG
 $STAMP Log        -  [Behaviour] Joining wrld_smoke-0000-0000-0000-000000000001:1~private(usr_me)~region(us)
 $STAMP Log        -  [Behaviour] Entering Room: Smoke Test World
-$STAMP Log        -  [Behaviour] OnPlayerJoined SmokeTestPlayer (usr_smoke-0000-0000-0000-000000000001)
+$STAMP Log        -  [Behaviour] OnPlayerJoined SmokeTestPlayer (usr_5a0be000-0000-4000-8000-000000000001)
 LOG
 
 T0="$(date '+%Y-%m-%d %H:%M:%S')"

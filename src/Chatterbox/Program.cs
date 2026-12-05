@@ -197,6 +197,9 @@ internal static class Program
                 "Check that this folder can be written and has free space, then start Chatterbox again. " +
                 "Captions can't run until then.", error: false);
         }
+        // Previous-generation pack files an earlier install could not remove
+        // (PackStaging.Commit), before anything from those folders loads.
+        PackStaging.Sweep(PackStaging.Root);
         SttEnginePack.RegisterNativeResolver();
         SttGpuPack.PreloadRuntime();
         HookWhisperLoaderLog();
@@ -244,6 +247,15 @@ internal static class Program
             .RegisterWebMessageReceivedHandler((_, raw) => OnUiMessage(ctrl, raw));
         var icon = Path.Combine(UiDir, "app.png");
         if (File.Exists(icon)) _window.SetIconFile(icon);
+        // The page is the app's own UI and nothing else: no developer tools
+        // (WebKit's inspector) in a release build, and no browser
+        // permissions (microphone, camera, location...) handed out silently
+        // — the microphone is captured natively (PipeWire), never through
+        // the page.
+#if !DEBUG
+        _window.SetDevToolsEnabled(false);
+#endif
+        _window.SetGrantBrowserPermissions(false);
 
         // kill, Steam's Stop, Ctrl+C: leave the way the close button does
         // (captions stop, the chatbox is cleared, the session summary is
@@ -282,10 +294,29 @@ internal static class Program
         // say so (the toast waits for the page like everything else).
         if (AppUpdater.LatestReleaseUrlOverride is { } updateSource)
             BootLog.Append($"update source overridden: {updateSource}");
-        if (new AppUpdater { ExePath = _exePath ?? Path.Combine(AppContext.BaseDirectory, AppUpdater.ExeName) }.FinishPendingUpdate() is { } updated)
+        var updater = new AppUpdater { ExePath = _exePath ?? Path.Combine(AppContext.BaseDirectory, AppUpdater.ExeName) };
+        if (updater.FinishPendingUpdate() is { } updated)
         {
             BootLog.Append("update: " + updated);
             SendToUi("toast", new { ok = true, msg = "Chatterbox " + updated });
+        }
+        // A new version that has now started this many times without its
+        // page ever connecting is put back to the one it replaced.
+        if (updater.ShouldRollBack())
+        {
+            var relaunchArgs = ForwardedArgs(_ownArgs).ToList();
+            if (_withVrchat && !relaunchArgs.Contains(ExitWithVrchatFlag)) relaunchArgs.Add(ExitWithVrchatFlag);
+            relaunchArgs.Add("--after");
+            relaunchArgs.Add(Environment.ProcessId.ToString());
+            var rollbackError = updater.StartRollback(relaunchArgs);
+            BootLog.Append(rollbackError == null
+                ? $"update: this version never reached its window in {AppUpdater.RollbackAfterBoots} starts — rolling back to the previous version"
+                : $"update: rollback could not start ({rollbackError})");
+            if (rollbackError == null)
+            {
+                BootSentinel.Clear();
+                return 0;
+            }
         }
         if (unfinished != null)
             BootLog.Append($"previous run ({unfinished.Version} started {unfinished.StartedAt:HH:mm:ss}, pid {unfinished.Pid}) " +
@@ -639,6 +670,7 @@ internal static class Program
     private static volatile bool _withVrchat;
     private static readonly string[] ValueFlags = { "--data-dir", "--vrchat-log-dir", "--capture-command", "--update-url" };
     private static readonly string[] SwitchFlags = { "--assume-vrchat-running", ExitWithVrchatFlag };
+    private const int MaxUiMessageChars = 256 * 1024;
 
     // The switches of this instance that its successor must see again —
     // never the game's command line, never --after.
@@ -674,19 +706,28 @@ internal static class Program
     // everything queued during boot (in order, ahead of this reply).
     private static void OnUiMessage(StandaloneSttController ctrl, string raw)
     {
+        // The page's messages are small {action,...} objects; anything else
+        // is not from it and is not acted on (nor does it count as the page
+        // having connected, or as a heartbeat).
+        JObject msg;
+        try
+        {
+            if (raw.Length > MaxUiMessageChars) throw new InvalidDataException($"UI message of {raw.Length} chars");
+            msg = JObject.Parse(raw);
+            if (msg["action"]?.Type != JTokenType.String) throw new InvalidDataException("UI message without an action");
+        }
+        catch (Exception ex) { ErrorLog.WriteEntry("OnUiMessage", ex); return; }
         Interlocked.Exchange(ref _lastPingAt, Environment.TickCount64);   // any message counts as a heartbeat
         if (UiReady.TrySetResult())
         {
             BootLog.Append($"ui: page connected {Environment.TickCount64 - _bootTick} ms after start, " +
                            $"{ToUi.Reader.Count} queued message(s) released");
             BootSentinel.Mark(BootSentinel.PhaseWindow);   // the start made it; the marker now guards the run
+            // A just-installed update has proven it starts: drop its backup.
+            new AppUpdater { ExePath = _exePath ?? Path.Combine(AppContext.BaseDirectory, AppUpdater.ExeName) }.CommitUpdate();
             ctrl.UiConnected();
         }
-        try
-        {
-            var msg = JObject.Parse(raw);
-            ctrl.HandleMessage(msg["action"]?.ToString() ?? "", msg);
-        }
+        try { ctrl.HandleMessage(msg["action"]!.ToString(), msg); }
         catch (Exception ex) { ErrorLog.WriteEntry("OnUiMessage", ex); }
     }
 

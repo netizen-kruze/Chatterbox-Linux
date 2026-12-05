@@ -164,6 +164,51 @@ public sealed class SttModelManager
         return (true, null);
     }
 
+    // The catalog model a single-file Whisper ggml name belongs to, or null
+    // for a file the catalog does not know (a custom model the user put in
+    // the folder).
+    public static SttModelInfo? CatalogWhisperFor(string fileName) =>
+        SttModelCatalog.Models.FirstOrDefault(m => !SttModelCatalog.IsComponent(m.Id) && m.Files.Count == 1 &&
+            string.Equals(m.PrimaryFileName, fileName, StringComparison.OrdinalIgnoreCase));
+
+    // A ggml file the Whisper engine may load: a catalog model only with its
+    // exact catalog size (a truncated or half-replaced download is never
+    // picked), a custom file as it is. Never the voice detector, never a
+    // .partial.
+    public bool IsUsableWhisperFile(string path)
+    {
+        var name = Path.GetFileName(path);
+        if (name.Contains("silero", StringComparison.OrdinalIgnoreCase)) return false;
+        if (!name.StartsWith("ggml-", StringComparison.OrdinalIgnoreCase) ||
+            !name.EndsWith(".bin", StringComparison.OrdinalIgnoreCase)) return false;
+        if (!File.Exists(path)) return false;
+        var known = CatalogWhisperFor(name);
+        return known == null || IsInstalled(known);
+    }
+
+    // Which Whisper model file to load: the user's choice (a bare file name
+    // from the settings, so it can never point outside the model folder)
+    // when it is usable, else the recommended catalog model when installed,
+    // else the smallest usable ggml file in the folder. Null = none.
+    public string? ResolveWhisperModel(string? setting, string? recommendedId)
+    {
+        if (!string.IsNullOrEmpty(setting))
+        {
+            var chosen = Path.Combine(ModelDir, Path.GetFileName(setting));
+            if (IsUsableWhisperFile(chosen)) return chosen;
+        }
+
+        var recommended = recommendedId == null ? null : SttModelCatalog.Find(recommendedId);
+        if (recommended != null && !SttModelCatalog.IsComponent(recommended.Id) && recommended.Files.Count == 1 && IsInstalled(recommended))
+            return PathFor(recommended);
+
+        if (!Directory.Exists(ModelDir)) return null;
+        return Directory.EnumerateFiles(ModelDir, "ggml-*.bin")
+            .Where(IsUsableWhisperFile)
+            .OrderBy(f => new FileInfo(f).Length)
+            .FirstOrDefault();
+    }
+
     private bool IsFileCurrent(SttModelInfo model, SttModelFile file) =>
         new FileInfo(PathFor(model, file)) is { Exists: true } fi && fi.Length == file.SizeBytes;
 
@@ -207,6 +252,11 @@ public sealed class SttModelManager
             // The partial is longer than what the server now has: it can
             // never be continued, so the next try starts clean.
             return (false, $"{model.DisplayName} ({file.FileName}): download failed — the source changed; retry to download it afresh");
+        }
+        catch (InvalidDataException ex)
+        {
+            // More bytes than the file can be: the partial is not worth keeping.
+            return (false, $"{model.DisplayName} ({file.FileName}): download failed — {ex.Message}");
         }
         catch (Exception ex)
         {

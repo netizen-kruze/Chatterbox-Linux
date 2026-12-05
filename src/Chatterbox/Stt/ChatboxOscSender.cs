@@ -17,18 +17,48 @@ public sealed class ChatboxOscSender : IDisposable
 
     private readonly UdpClient _udp;
     private readonly object _sendGate = new();
+    private readonly ChatboxSendClock _clock;
 
-    public ChatboxOscSender(string ip = "127.0.0.1", int port = 9000)
+    // Every text send marks `clock` (default: the process-wide one the
+    // caption throttle reads — see ChatboxSendClock).
+    public ChatboxOscSender(string ip = "127.0.0.1", int port = 9000, ChatboxSendClock? clock = null)
     {
         _udp = new UdpClient();
         _udp.Connect(ip, port);
+        _clock = clock ?? ChatboxSendClock.Shared;
     }
 
     public void SendInput(string text)
     {
-        if (text.Length > MaxChars) text = text[..MaxChars];
         // Immediate send on, notification sound off.
-        Send(Packet("/chatbox/input", ",sTF", text));
+        Send(Packet("/chatbox/input", ",sTF", ChatboxText(text)));
+        _clock.MarkSent();
+    }
+
+    // What may go in the chatbox: no NUL (it would end the OSC string
+    // early) and no other control characters but the line break, no
+    // unpaired surrogate halves, and at most MaxChars UTF-16 units — cut
+    // before a surrogate pair rather than through it, which would send a
+    // replacement glyph.
+    internal static string ChatboxText(string? text)
+    {
+        if (string.IsNullOrEmpty(text)) return "";
+        var sb = new StringBuilder(Math.Min(text.Length, MaxChars));
+        for (int i = 0; i < text.Length && sb.Length < MaxChars; i++)
+        {
+            char c = text[i];
+            if (char.IsHighSurrogate(c))
+            {
+                if (i + 1 >= text.Length || !char.IsLowSurrogate(text[i + 1])) continue;   // unpaired
+                if (sb.Length + 2 > MaxChars) break;                                       // would split the pair
+                sb.Append(c).Append(text[++i]);
+                continue;
+            }
+            if (char.IsLowSurrogate(c)) continue;                                          // unpaired
+            if ((c < ' ' && c != '\n') || c == '\u007F') continue;
+            sb.Append(c);
+        }
+        return sb.ToString();
     }
 
     public void SendTyping(bool active) =>

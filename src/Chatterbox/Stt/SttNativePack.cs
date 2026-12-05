@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.IO.Compression;
 using System.Linq;
 using System.Net.Http;
 using System.Security.Cryptography;
@@ -41,6 +40,14 @@ public sealed class SttNativePack
     public static void SetUserAgent(string ua) =>
         Http.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", ua);
 
+    // A copy that installs under another root (tests).
+    internal SttNativePack WithRoot(string root, string stagingRoot, string? url = null) =>
+        new(Id, DisplayName, License, Attribution, url ?? _nupkgUrl, SizeBytes, _nupkgSha256, _archivePrefix, _files)
+        { Root = root, StagingRoot = stagingRoot };
+
+    internal static HttpMessageHandler? TestHandler { set => _testHttp = value == null ? null : new HttpClient(value); }
+    private static HttpClient? _testHttp;
+
     public SttNativePack(string id, string displayName, string license, string attribution,
         string nupkgUrl, long nupkgSize, string nupkgSha256, string archivePrefix, PackFile[] files)
     {
@@ -51,80 +58,96 @@ public sealed class SttNativePack
 
     public static string InstallRoot => Path.Combine(SttPaths.NativeDir, "native");
 
+    // Where this pack's files go (tests point it at a temp folder) and
+    // where its generations are staged.
+    // Read when used, not when the pack object is made: --data-dir moves
+    // the runtime root at startup.
+    private readonly string? _root, _stagingRoot;
+    internal string Root { get => _root ?? InstallRoot; init => _root = value; }
+    internal string StagingRoot { get => _stagingRoot ?? PackStaging.Root; init => _stagingRoot = value; }
+
     public IReadOnlyList<PackFile> Files => _files;
 
-    private static string PathFor(PackFile f) => Path.Combine(InstallRoot, f.Subdir, f.Name);
+    private string PathFor(PackFile f) => Path.Combine(Root, f.Subdir, f.Name);
+
+    private IEnumerable<(string Entry, PackStaging.PinnedFile File)> Pinned() =>
+        _files.Select(f => (_archivePrefix + f.Subdir + "/" + f.Name,
+            new PackStaging.PinnedFile($"{f.Subdir}/{f.Name}", PathFor(f), f.Size, f.Sha256)));
 
     public bool IsInstalled() =>
         _files.All(f => new FileInfo(PathFor(f)) is { Exists: true } fi && fi.Length == f.Size);
 
+    // The archive is staged under the install root (the filesystem it
+    // unpacks to — never /tmp, which is RAM on Fedora), and a network failure keeps it so the next attempt resumes it,
+    // like every other pack; a bad hash, a cancel or a source that changed
+    // drops it. The libraries are extracted and verified in a staging
+    // folder and moved into place together (PackStaging): a failed or
+    // cancelled install leaves the previous build or none, never a mix of
+    // variants the loader could pick up.
+    private string StagedArchive => Path.Combine(Root, Id + ".download");
+
     public async Task<(bool Ok, string? Error)> DownloadAsync(Action<long, long> onProgress, CancellationToken ct = default)
     {
-        var tempNupkg = Path.Combine(Path.GetTempPath(), $"chatterbox-{Id}-{Guid.NewGuid():N}.nupkg");
+        var tempNupkg = StagedArchive;
+        var staging = PackStaging.StagingDir(StagingRoot, Id);
         try
         {
-            using (var response = await Http.GetAsync(_nupkgUrl, HttpCompletionOption.ResponseHeadersRead, ct))
+            Directory.CreateDirectory(Root);
+            PackStaging.TryDeleteDir(staging);
+            long have = 0;
+            try { if (new FileInfo(tempNupkg) is { Exists: true } fi && fi.Length < SizeBytes) have = fi.Length; } catch { }
+            SttDownload.EnsureFreeSpace(Root, SizeBytes - have + _files.Sum(f => f.Size) + 16_000_000);
+        }
+        catch (Exception ex)
+        {
+            return (false, $"{DisplayName}: {ex.Message}");
+        }
+        bool keepTemp = false;
+        try
+        {
+            using (var sha = SHA256.Create())
             {
-                response.EnsureSuccessStatusCode();
-                SttDownload.EnsureFreeSpace(Path.GetTempPath(), SizeBytes);
-                Directory.CreateDirectory(InstallRoot);
-                SttDownload.EnsureFreeSpace(InstallRoot, _files.Sum(f => f.Size) + SizeBytes);
-                using var sha = SHA256.Create();
-                await using (var source = await response.Content.ReadAsStreamAsync(ct))
-                await using (var target = File.Create(tempNupkg))
-                {
-                    await SttDownload.CopyAsync(source, target, sha, received => onProgress(received, SizeBytes), ct);
-                }
+                long received = await SttDownload.ResumableDownloadAsync(_testHttp ?? Http, _nupkgUrl, tempNupkg, SizeBytes, sha,
+                    got => onProgress(got, SizeBytes), ct);
                 var hash = Convert.ToHexString(sha.Hash!).ToLowerInvariant();
-                if (hash != _nupkgSha256)
+                if (received != SizeBytes || hash != _nupkgSha256)
                     return (false, $"{DisplayName}: package SHA-256 mismatch — download corrupt or source changed");
             }
 
-            using (var zip = ZipFile.OpenRead(tempNupkg))
-            {
-                foreach (var file in _files)
-                {
-                    ct.ThrowIfCancellationRequested();
-                    var entry = zip.GetEntry(_archivePrefix + file.Subdir + "/" + file.Name);
-                    if (entry == null) return (false, $"{DisplayName}: {file.Subdir}/{file.Name} missing from the package");
-
-                    var dir = Path.Combine(InstallRoot, file.Subdir);
-                    Directory.CreateDirectory(dir);
-                    // Written beside and renamed over, like the bundled
-                    // natives: a mapped library truncated in place is a SIGBUS
-                    // for any other instance that has it loaded.
-                    var partial = Path.Combine(dir, file.Name + ".partial");
-                    entry.ExtractToFile(partial, overwrite: true);
-                    if (new FileInfo(partial).Length != file.Size || SttModelManager.ComputeSha256(partial) != file.Sha256)
-                    {
-                        File.Delete(partial);
-                        return (false, $"{DisplayName}: {file.Name} failed verification");
-                    }
-                    File.Move(partial, Path.Combine(dir, file.Name), overwrite: true);
-                }
-            }
+            var generation = new List<(string Staged, string Final)>();
+            var problem = PackStaging.ExtractVerified(tempNupkg, Pinned(), staging, Root, generation, ct);
+            if (problem != null) return (false, $"{DisplayName}: {problem}");
+            ct.ThrowIfCancellationRequested();
+            PackStaging.Commit(generation);
             return (true, null);
         }
         catch (OperationCanceledException) { return (false, "download cancelled"); }
-        catch (Exception ex) { return (false, $"{DisplayName}: download failed — {ex.Message}"); }
+        catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.RequestedRangeNotSatisfiable)
+        {
+            return (false, $"{DisplayName}: download failed — the source changed; retry to download it afresh");
+        }
+        catch (InvalidDataException ex) { return (false, $"{DisplayName}: download failed — {ex.Message}"); }
+        catch (Exception ex)
+        {
+            keepTemp = true;
+            return (false, $"{DisplayName}: download failed — {ex.Message} (a retry continues where it stopped)");
+        }
         finally
         {
-            try { if (File.Exists(tempNupkg)) File.Delete(tempNupkg); } catch { }
+            try { if (!keepTemp && File.Exists(tempNupkg)) File.Delete(tempNupkg); } catch { }
+            PackStaging.TryDeleteDir(staging);
         }
     }
+
+    // File by file, what is on disk. hash=false: presence and size only.
+    public PackReport Inspect(bool hash = true) =>
+        PackStaging.Inspect(Id, DisplayName, Pinned().Select(p => p.File), hash);
 
     // Re-hash installed files against the pins (the Verify action's coverage).
     public (int Ok, List<string> Bad) VerifyFiles()
     {
-        int ok = 0;
-        var bad = new List<string>();
-        foreach (var f in _files)
-        {
-            var path = PathFor(f);
-            if (File.Exists(path) && new FileInfo(path).Length == f.Size && SttModelManager.ComputeSha256(path) == f.Sha256) ok++;
-            else bad.Add($"{DisplayName} ({f.Subdir}/{f.Name})");
-        }
-        return (ok, bad);
+        var report = Inspect(hash: true);
+        return (report.Files.Count(f => f.State == PackFileState.Ok), report.ProblemLines.ToList());
     }
 
     public bool Delete()
@@ -136,7 +159,8 @@ public sealed class SttNativePack
                 var path = PathFor(f);
                 if (File.Exists(path)) File.Delete(path);
             }
-            foreach (var dir in _files.Select(f => Path.Combine(InstallRoot, f.Subdir)).Distinct())
+            PackStaging.TryDelete(StagedArchive);
+            foreach (var dir in _files.Select(f => Path.Combine(Root, f.Subdir)).Distinct())
             {
                 try { if (Directory.Exists(dir) && !Directory.EnumerateFileSystemEntries(dir).Any()) Directory.Delete(dir); } catch { }
             }

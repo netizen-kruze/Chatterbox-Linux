@@ -283,18 +283,29 @@ and `~/.config/Chatterbox` away (restore after this section).
 - [ ] Update flow, offline-safe: serve a fake release with
       `python3 -m http.server` — a `latest.json` in GitHub's release shape
       (tag `vX.Y.Z` above the build, an asset named
-      `Chatterbox-X.Y.Z-linux-x64`, notes containing
-      `SHA-256: <hash of that file>`) — and launch a copy of the app with
+      `Chatterbox-X.Y.Z-linux-x64` and, since 1.8.0, its
+      `.manifest.json` and `.manifest.sig` beside it, every
+      `browser_download_url` on `http://127.0.0.1:8000/`) — and launch a
+      copy of the app with
       `--update-url http://127.0.0.1:8000/latest.json --data-dir <throwaway>`.
+      Make the pair with `./build.sh` (a build whose csproj says X.Y.Z) or
+      `dotnet run --project tools/ReleaseSigner -- sign <file> X.Y.Z <key> linux-x64`;
+      the app only accepts the publisher's key, so the test file is signed
+      with the real one — keep it on this machine. Plain http is accepted
+      for 127.0.0.1/localhost only. Unsigned (delete the two manifest
+      assets) → "the release is not signed …"; a manifest signed with
+      another key or edited by hand → "not signed by Chatterbox's
+      publisher key", nothing downloaded.
       Check → "Version X.Y.Z is available"; Update now → progress bar,
       "Installing…", Chatterbox exits and comes back by itself (1.7.2: the
       file is swapped by a helper after the old process is gone, never
       underneath it); the new instance toasts "Chatterbox updated from …
       to X.Y.Z", `last_boot.log` carries the "update:" lines, the file
-      under the old name is executable (`ls -l`) and no `Chatterbox.old` /
-      `Chatterbox.new` is left beside it. Run from the app-grid install
-      AND from a copy in ~/Downloads: each replaces its own path. A wrong
-      SHA-256 in the notes → "SHA-256 mismatch", nothing replaced. Update
+      under the old name is executable (`ls -l`), `Chatterbox.old` stays
+      beside it only until the new window has come up (1.8.0) and no
+      `Chatterbox.new` is left. Run from the app-grid install
+      AND from a copy in ~/Downloads: each replaces its own path. A file
+      changed after signing → "SHA-256 mismatch", nothing replaced. Update
       now while captions run → "Stop captions before updating". From a
       read-only folder (`/opt`) → "Update failed — … is not writable", the
       app keeps running.
@@ -353,3 +364,27 @@ Record results here with date + commit.
       (`last_boot.log`: settings from "first run", no provisional wait),
       even though `~/.config/Chatterbox/last-run-version` says it ran
       before.
+
+## 1.8.0 (Codex audit port) — needs a real Linux desktop
+
+- [ ] Rollback: install a signed test release X.Y.Z whose page never
+      connects (a build that exits before its window comes up), start it
+      three times → the third start logs "rolling back to the previous
+      version", the old version comes back and toasts "the update to X.Y.Z
+      did not start properly". `Chatterbox.old` is gone afterwards.
+- [ ] Safe boot covers every auto-start: `kill -9` Chatterbox while
+      captions run, start it again with a watched player in the instance →
+      no captions; that player leaving and rejoining, or a world change,
+      still starts none until Start is pressed.
+- [ ] Captions view: a one-word utterance appears in the Captions tab
+      exactly as VRChat's chatbox shows it (the final, not the partial).
+- [ ] Microphone: unplug the saved microphone → the selector shows
+      "<name> (not connected)"; auto-start does not start; Start says it
+      is using the system default.
+- [ ] Packs: cancel a GPU pack download during cuBLAS → the runtime folder
+      holds the previous pack or nothing
+      (`ls ~/.local/share/Chatterbox/runtimes/cuda/linux-x64`); truncate one
+      installed `.so` → Verify names it.
+- [ ] A release build has no WebKit inspector (right-click → no "Inspect
+      Element") and the page still loads under its Content-Security-Policy
+      (the window is not blank; `last_boot.log` says "page connected").

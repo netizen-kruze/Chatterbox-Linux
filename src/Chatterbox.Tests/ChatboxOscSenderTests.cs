@@ -41,4 +41,27 @@ public class ChatboxOscSenderTests
         Assert.Equal(12, p.Length);
         Assert.Equal(new byte[] { 0xC3, 0xA9, 0, 0 }, p[8..12]);
     }
+
+    // ── what may go in the chatbox (Codex audit C20) ──
+
+    [Fact]
+    public void ControlCharactersAreStripped_LineBreaksKept()
+    {
+        Assert.Equal("ab\ncd", ChatboxOscSender.ChatboxText("a\0b\ncd\u0007\u007F"));
+        Assert.Equal("", ChatboxOscSender.ChatboxText(null));
+    }
+
+    [Fact]
+    public void TheCapNeverSplitsASurrogatePair()
+    {
+        const string Emoji = "\U0001F600";
+        var straddles = new string('x', ChatboxOscSender.MaxChars - 1) + Emoji;
+        var cut = ChatboxOscSender.ChatboxText(straddles);
+        Assert.Equal(ChatboxOscSender.MaxChars - 1, cut.Length);
+        Assert.False(char.IsHighSurrogate(cut[^1]));
+        var fits = new string('x', ChatboxOscSender.MaxChars - 2) + Emoji;
+        Assert.Equal(ChatboxOscSender.MaxChars, ChatboxOscSender.ChatboxText(fits).Length);
+        // Unpaired halves are dropped.
+        Assert.Equal("ab", ChatboxOscSender.ChatboxText("a" + Emoji[0] + "b" + Emoji[1]));
+    }
 }

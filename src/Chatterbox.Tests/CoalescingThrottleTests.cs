@@ -62,4 +62,35 @@ public class CoalescingThrottleTests
         Thread.Sleep(350);
         lock (sent) Assert.Equal(new[] { "a" }, sent);
     }
+
+    // A relay restart (a new throttle) or a send outside it (a Stop's
+    // clear) must not reset VRChat's rate limit (Codex audit C20).
+    [Fact]
+    public void ASharedClockCarriesTheIntervalAcrossThrottles()
+    {
+        var clock = new ChatboxSendClock();
+        var sent = new List<string>();
+        using (var first = new CoalescingThrottle(s => { lock (sent) sent.Add(s); }, 400, clock))
+            first.Update("a");
+        Assert.True(clock.MsUntilFree(400) > 0);
+        using var second = new CoalescingThrottle(s => { lock (sent) sent.Add(s); }, 400, clock);
+        second.Update("b");
+        lock (sent) Assert.Equal(new[] { "a" }, sent);           // held back, not sent at once
+        Assert.True(WaitFor(() => { lock (sent) return sent.Count == 2; }, 3000));
+        lock (sent) Assert.Equal("b", sent[1]);
+    }
+
+    [Fact]
+    public void AnOutsideSendOnTheClockDelaysTheNextCaption()
+    {
+        var clock = new ChatboxSendClock();
+        var sent = new List<string>();
+        using var t = new CoalescingThrottle(s => { lock (sent) sent.Add(s); }, 400, clock);
+        clock.MarkSent();                                          // e.g. a Stop's clear
+        t.Update("a");
+        lock (sent) Assert.Empty(sent);
+        Assert.True(WaitFor(() => { lock (sent) return sent.Count == 1; }, 3000));
+        Assert.True(clock.WaitUntilFree(400, 2000));
+        Assert.Equal(0, clock.MsUntilFree(400));
+    }
 }

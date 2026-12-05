@@ -37,17 +37,35 @@ public sealed class SttChatboxRelay : IDisposable
     public bool TypingIndicator { get; set; } = true;
 
     // Translation (optional). When set, finished utterances go through it
-    // before they reach the chatbox, one at a time and in order; the live
+    // before they reach the chatbox, one at a time and in order (see
+    // SttTranslationQueue, which also bounds the backlog); the live
     // (partial) text is withheld from the chatbox meanwhile, because a
     // reader of the target language gains nothing from it — the typing
     // indicator covers the gap. A translation that fails or comes back
     // empty falls back to the original words, so nothing said is lost.
-    // Set before Start, or between utterances; cleared by Stop.
-    public Func<string, CancellationToken, Task<string?>>? Translator { get; set; }
+    public Func<string, CancellationToken, Task<string?>>? Translator
+    {
+        get => _translations.Translator;
+        set => _translations.Translator = value;
+    }
     public bool ShowOriginal { get; set; }
     public event Action<string, string>? OnTranslated;   // (original, translated)
-    private readonly SemaphoreSlim _translateGate = new(1, 1);
-    private CancellationTokenSource? _translateCts;
+    private readonly SttTranslationQueue _translations;
+
+    // Completes once no translation can run any more — the owner frees the
+    // translation model only after this (Stop/Dispose start it).
+    public Task TranslationsDone { get; private set; } = Task.CompletedTask;
+
+    // Completes when the translation in flight has finished; set Translator
+    // to null (or the new one) first, then await this before disposing the
+    // model the old delegate used.
+    public Task TranslationIdleAsync() => _translations.IdleAsync();
+
+    // Every change to the chatbox window — live text, a committed or
+    // translated utterance, the long-pause clear, Stop's clear — happens
+    // under this lock: they arrive from the speech thread, the translation
+    // worker and the host, and the buffer is not thread-safe.
+    private readonly object _bufferLock = new();
 
     // Raised after each chatbox text send — the host uses this for the
     // UI's sent-preview.
@@ -77,17 +95,34 @@ public sealed class SttChatboxRelay : IDisposable
         _buffer = new RollingChatboxBuffer(
             RollingChatboxBuffer.DefaultMaxChars - (hideBackgroundReserve ? 2 : 0));
         _osc = new ChatboxOscSender(ip, port);
+        _translations = new SttTranslationQueue(CommitTranslated, ex =>
+        {
+            ErrorLog.WriteEntry("Translate", ex);
+            OnLog?.Invoke($"[STT] translation failed — {ex.Message}");
+        });
         _onPartial = (committed, _) =>
         {
             if (Translator != null) return;
-            _buffer.UpdateLive(committed, _nextOnNewLine);
-            Push();
+            lock (_bufferLock)
+            {
+                if (!_started) return;
+                _buffer.UpdateLive(committed, _nextOnNewLine);
+                Push();
+            }
         };
         _onFinal = text =>
         {
-            if (Translator == null) { _buffer.CommitUtterance(text, _nextOnNewLine); Push(); return; }
-            bool onNewLine = _nextOnNewLine;
-            _ = TranslateAndCommitAsync(text, onNewLine);
+            if (Translator == null)
+            {
+                lock (_bufferLock)
+                {
+                    if (!_started) return;
+                    _buffer.CommitUtterance(text, _nextOnNewLine);
+                    Push();
+                }
+                return;
+            }
+            _translations.Enqueue(text, _nextOnNewLine);
         };
         _onSpeechActive = OnSpeechActiveChanged;
     }
@@ -97,8 +132,10 @@ public sealed class SttChatboxRelay : IDisposable
         if (_started) return;
         _started = true;
 
-        _throttle = new CoalescingThrottle(SendText, IntervalMs);
-        _translateCts = new CancellationTokenSource();
+        // One clock for every chatbox send in the process: a relay restart
+        // or Stop's clear can't open a gap in VRChat's rate limit.
+        _throttle = new CoalescingThrottle(SendText, IntervalMs, ChatboxSendClock.Shared);
+        _translations.Start();
         _typingPulse = new System.Threading.Timer(
             _ => { if (_speechActive && TypingIndicator) _osc.SendTyping(true); },
             null, Timeout.Infinite, Timeout.Infinite);
@@ -120,46 +157,33 @@ public sealed class SttChatboxRelay : IDisposable
 
         _typingPulse?.Dispose();
         _typingPulse = null;
-        try { _translateCts?.Cancel(); } catch { }
-        _translateCts?.Dispose();
-        _translateCts = null;
-        _throttle?.Dispose();
-        _throttle = null;
+        TranslationsDone = _translations.Stop();
+        lock (_bufferLock)
+        {
+            _throttle?.Dispose();
+            _throttle = null;
 
-        // Leave the game chatbox clean.
-        if (TypingIndicator) _osc.SendTyping(false);
-        _osc.SendInput("");
-        _buffer.Clear();
-        _speechEndedAt = 0;
-        _nextOnNewLine = false;
+            // Leave the game chatbox clean.
+            if (TypingIndicator) _osc.SendTyping(false);
+            _osc.SendInput("");
+            _buffer.Clear();
+            _speechEndedAt = 0;
+            _nextOnNewLine = false;
+        }
         OnLog?.Invoke("[STT] chatbox relay stopped");
     }
 
-    // One utterance at a time, in arrival order; the gate keeps a slow
-    // translation from reordering two quick sentences.
-    private async Task TranslateAndCommitAsync(string text, bool onNewLine)
+    // The translation worker's result (or the original, when translation
+    // was skipped or failed) joins the chatbox window.
+    private void CommitTranslated(string original, string? translated, bool onNewLine)
     {
-        var translator = Translator;
-        var cts = _translateCts;
-        if (translator == null || cts == null) return;
-        var ct = cts.Token;
-        string? translated = null;
-        try
+        lock (_bufferLock)
         {
-            await _translateGate.WaitAsync(ct).ConfigureAwait(false);
-            try { translated = await translator(text, ct).ConfigureAwait(false); }
-            finally { _translateGate.Release(); }
+            if (!_started) return;
+            _buffer.CommitUtterance(ChatboxText(original, translated, ShowOriginal), onNewLine);
+            Push();
         }
-        catch (OperationCanceledException) { return; }
-        catch (Exception ex)
-        {
-            ErrorLog.WriteEntry("Translate", ex);
-            OnLog?.Invoke($"[STT] translation failed — {ex.Message}");
-        }
-        if (ct.IsCancellationRequested || !_started) return;
-        _buffer.CommitUtterance(ChatboxText(text, translated, ShowOriginal), onNewLine);
-        Push();
-        if (translated != null) OnTranslated?.Invoke(text, translated);
+        if (translated != null) OnTranslated?.Invoke(original, translated);
     }
 
     // What the chatbox gets for a finished utterance: the translation, the
@@ -188,9 +212,12 @@ public sealed class SttChatboxRelay : IDisposable
         // enough that the in-game bubble has faded, it starts a fresh window.
         if (active)
         {
-            var gap = _speechEndedAt == 0 ? 0 : Environment.TickCount64 - _speechEndedAt;
-            if (gap >= ClearGapMs) _buffer.Clear();
-            _nextOnNewLine = gap >= NewLineGapMs && gap < ClearGapMs;
+            lock (_bufferLock)
+            {
+                var gap = _speechEndedAt == 0 ? 0 : Environment.TickCount64 - _speechEndedAt;
+                if (gap >= ClearGapMs) _buffer.Clear();
+                _nextOnNewLine = gap >= NewLineGapMs && gap < ClearGapMs;
+            }
         }
         else
             _speechEndedAt = Environment.TickCount64;

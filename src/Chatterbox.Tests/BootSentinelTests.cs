@@ -29,11 +29,11 @@ public class BootSentinelTests : IDisposable
     public void ThePhaseFollowsTheRunAndIsReportedNextTime()
     {
         Assert.Null(BootSentinel.Arm("1.7.2"));
-        Assert.EndsWith("|boot", File.ReadAllText(_path));
+        Assert.Equal("boot", BootSentinel.Parse(File.ReadAllText(_path)).Phase);
         BootSentinel.Mark(BootSentinel.PhaseWindow);
-        Assert.EndsWith("|window", File.ReadAllText(_path));
+        Assert.Equal("window", BootSentinel.Parse(File.ReadAllText(_path)).Phase);
         BootSentinel.Mark(BootSentinel.PhaseCaptions);
-        Assert.EndsWith("|captions", File.ReadAllText(_path));
+        Assert.Equal("captions", BootSentinel.Parse(File.ReadAllText(_path)).Phase);
 
         // "The next start": the run above died with captions running.
         BootSentinel.ResetForTests();
@@ -147,6 +147,34 @@ public class BootSentinelTests : IDisposable
         Assert.Equal("?", previous!.Version);
         Assert.Equal(0, previous.Pid);
     }
+
+    // ── Codex audit C13: the marker names the run's binary ──
+
+    [Fact]
+    public void TheMarkerRecordsTheRunsBinary()
+    {
+        BootSentinel.Arm("1.8.0");
+        var previous = BootSentinel.Arm("1.8.0");
+        Assert.Equal(Environment.ProcessPath ?? "", previous!.ExePath);
+    }
+
+    [Fact]
+    public void AnExePathWithABarSurvives()
+    {
+        var u = BootSentinel.Parse("1.8.0|2026-12-05T10:00:00.0000000+00:00|4242|captions|/home/u/odd|name/Chatterbox");
+        Assert.Equal(4242, u.Pid);
+        Assert.Equal(BootSentinel.PhaseCaptions, u.Phase);
+        Assert.Equal("/home/u/odd|name/Chatterbox", u.ExePath);
+    }
+
+    [Fact]
+    public void AnOlderFourFieldMarkerStillReads()
+    {
+        var u = BootSentinel.Parse("1.7.3|2026-10-13T10:00:00.0000000+00:00|77|window");
+        Assert.Equal(77, u.Pid);
+        Assert.Equal(BootSentinel.PhaseWindow, u.Phase);
+        Assert.Equal("", u.ExePath);
+    }
 }
 
 // The crash record, read from coredumpctl and the journal: only lines
@@ -171,6 +199,23 @@ public class CrashRecordTests
         Assert.DoesNotContain("Hint", all);
         Assert.DoesNotContain("unrelated", all);
         Assert.DoesNotContain("No coredumps", all);
+    }
+
+    [Fact]
+    public void GivenThePid_KeepsOnlyThatRunsLines()
+    {
+        // Codex audit C13: another copy's crash, or an earlier run's, is not this run's.
+        var text =
+            "Tue 2026-09-05 05:36:58 UTC 12345 1000 1000 SIGSEGV present /home/u/Apps/Chatterbox/Chatterbox 2.1M\n" +
+            "Tue 2026-09-05 05:40:00 UTC 9999 1000 1000 SIGSEGV present /home/u/Other/Chatterbox 2.1M\n" +
+            "2026-09-05T05:36:58+0000 box kernel: Chatterbox[12345]: segfault at 0 ip 0 sp 0 error 4\n" +
+            "2026-09-05T05:36:58+0000 box systemd-coredump[12350]: Process 12345 (Chatterbox) of user 1000 dumped core.\n" +
+            "2026-09-05T05:41:00+0000 box systemd-coredump[10001]: Process 123456 (Chatterbox) of user 1000 dumped core.\n";
+        var lines = CrashRecord.FilterLines(text, "Chatterbox", pid: 12345);
+        Assert.Equal(3, lines.Count);
+        Assert.All(lines, l => Assert.Contains("12345", l));
+        Assert.DoesNotContain(lines, l => l.Contains("9999") || l.Contains("123456"));
+        Assert.Equal(5, CrashRecord.FilterLines(text, "Chatterbox").Count);   // no pid: by name only
     }
 
     [Fact]

@@ -29,8 +29,10 @@ public static class BootSentinel
     private static readonly object Gate = new();
     private static string? _version;    // set by Arm: this process owns the marker
     private static string _startedAt = "";
+    private static string _exePath = "";
 
-    public sealed record Unfinished(string Version, DateTime StartedAt, int Pid, string Phase)
+    // ExePath: the binary that run was started from ("" in older markers).
+    public sealed record Unfinished(string Version, DateTime StartedAt, int Pid, string Phase, string ExePath = "")
     {
         // "never reached the window" / "ended while captions were running" / …
         public string How => Phase switch
@@ -56,6 +58,7 @@ public static class BootSentinel
                 Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
                 _version = version;
                 _startedAt = DateTime.Now.ToString("o");
+                _exePath = Environment.ProcessPath ?? "";
                 File.WriteAllText(FilePath, Line(PhaseBoot));
             }
             catch { /* diagnostics must never affect startup */ }
@@ -93,30 +96,42 @@ public static class BootSentinel
         }
     }
 
-    private static string Line(string phase) => $"{_version}|{_startedAt}|{Environment.ProcessId}|{phase}";
+    // version|started|pid|phase|exe path. A Linux path can hold '|', so
+    // the path goes last and everything after the fourth '|' is the path.
+    private static string Line(string phase) => $"{_version}|{_startedAt}|{Environment.ProcessId}|{phase}|{_exePath}";
 
     // A marker with unreadable contents still means an unfinished start.
-    // Three fields is the format before 1.7.2 (no phase: a start).
+    // Three fields is the format before 1.7.2 (no phase: a start); four
+    // before 1.8.0 (no exe path).
     internal static Unfinished Parse(string text)
     {
-        var parts = (text ?? "").Trim().Split('|');
-        if (parts.Length is not (3 or 4)) return new Unfinished("?", DateTime.MinValue, 0, PhaseBoot);
+        var parts = (text ?? "").Trim().Split('|', 5);
+        if (parts.Length < 3) return new Unfinished("?", DateTime.MinValue, 0, PhaseBoot);
         DateTime.TryParse(parts[1], null, System.Globalization.DateTimeStyles.RoundtripKind, out var at);
         int.TryParse(parts[2], out var pid);
-        var phase = parts.Length == 4 && parts[3] is PhaseWindow or PhaseCaptions ? parts[3] : PhaseBoot;
-        return new Unfinished(parts[0], at, pid, phase);
+        var phase = parts.Length >= 4 && parts[3] is PhaseWindow or PhaseCaptions ? parts[3] : PhaseBoot;
+        var exe = parts.Length == 5 ? parts[4] : "";
+        return new Unfinished(parts[0], at, pid, phase, exe);
     }
 
     // Tests: forget that this process armed anything.
-    internal static void ResetForTests() { lock (Gate) { _version = null; _startedAt = ""; } }
+    internal static void ResetForTests() { lock (Gate) { _version = null; _startedAt = ""; _exePath = ""; } }
 }
 
 // systemd keeps the only record of a native crash: coredumpctl lists the
 // core dump (time, signal, executable) and the journal holds the lines
-// written around it. After an unfinished run, the entries naming this app
+// written around it. After an unfinished run, the entries about THAT run
 // are copied into error.log, where a user finds them without knowing
-// either tool exists. Best effort: on a machine where this user may not
-// read the system journal, the note says so.
+// either tool exists: they must name the app and, when the run's process
+// id is known, that id (coredumpctl's PID column, the kernel's
+// "Chatterbox[pid]: segfault", systemd-coredump's "Process pid (...)
+// dumped core") — another copy of the app, an earlier run, or the
+// update's /bin/sh helper is not this run. Best effort: on a machine where
+// this user may not read the system journal, the note says so.
+//
+// Unlike the Windows build, the record never decides the safe boot here
+// (an unfinished start or caption run always holds auto-start back), so a
+// record that cannot be read cannot let a crash loop through.
 public static class CrashRecord
 {
     public static void CollectInBackground(BootSentinel.Unfinished previous)
@@ -128,7 +143,7 @@ public static class CrashRecord
                 var since = previous.StartedAt == DateTime.MinValue
                     ? DateTime.Now.AddDays(-1)
                     : previous.StartedAt.AddMinutes(-1);
-                var lines = FilterLines(Query(since), "Chatterbox");
+                var lines = FilterLines(Query(since, previous), "Chatterbox", pid: previous.Pid);
                 string who = $"run of {previous.Version} started {previous.StartedAt:yyyy-MM-dd HH:mm:ss} (pid {previous.Pid}) {previous.How}";
                 ErrorLog.WriteNote("PreviousStart", lines.Count == 0
                     ? who + "; no crash record found in coredumpctl or the journal — it was probably killed " +
@@ -140,7 +155,7 @@ public static class CrashRecord
         });
     }
 
-    private static string Query(DateTime since)
+    private static string Query(DateTime since, BootSentinel.Unfinished previous)
     {
         if (!OperatingSystem.IsLinux()) return "";
         var stamp = since.ToString("yyyy-MM-dd HH:mm:ss");
@@ -148,7 +163,9 @@ public static class CrashRecord
         // coredumpctl matches the process name exactly, and the kernel keeps
         // 15 bytes of it: "Chatterbox-1.5.1-linux-x64" is "Chatterbox-1.5.".
         sb.Append(LinuxHost.Capture("coredumpctl",
-            new[] { "list", "--no-pager", "--no-legend", "--since=" + stamp, ProcessComm() }, 10_000));
+            new[] { "list", "--no-pager", "--no-legend", "--since=" + stamp,
+                previous.Pid > 0 ? previous.Pid.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                                 : ProcessComm(previous.ExePath.Length > 0 ? previous.ExePath : null) }, 10_000));
         sb.Append('\n');
         sb.Append(LinuxHost.Capture("journalctl",
             new[] { "--no-pager", "-q", "-o", "short-iso", "--since=" + stamp, "--grep=Chatterbox" }, 10_000));
@@ -162,15 +179,18 @@ public static class CrashRecord
         return name.Length > 15 ? name[..15] : name;
     }
 
-    // Keeps the lines that name the app, trimmed and capped — a tool's own
-    // chatter ("No coredumps found", permission hints) never qualifies.
-    internal static List<string> FilterLines(string text, string appName, int maxLines = 40)
+    // Keeps the lines that name the app — and, given the run's pid, that pid
+    // as a whole number — trimmed and capped. A tool's own chatter ("No
+    // coredumps found", permission hints) never qualifies.
+    internal static List<string> FilterLines(string text, string appName, int maxLines = 40, int pid = 0)
     {
         var result = new List<string>();
+        var pidPattern = pid > 0 ? new System.Text.RegularExpressions.Regex($@"(?<![0-9]){pid}(?![0-9])") : null;
         foreach (var raw in (text ?? "").Split('\n'))
         {
             var line = raw.Trim();
             if (line.Length == 0 || !line.Contains(appName, StringComparison.OrdinalIgnoreCase)) continue;
+            if (pidPattern != null && !pidPattern.IsMatch(line)) continue;
             result.Add("    " + line);
             if (result.Count >= maxLines) break;
         }

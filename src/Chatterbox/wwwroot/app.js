@@ -30,7 +30,9 @@ document.querySelectorAll('.rail button').forEach(b =>
 
 // ── captions stage ─────────────────────────────────────────────
 let running = false;
+let speaking = false;
 function setSpeech(active) {
+  speaking = !!active;
   $('pulse').hidden = !active || !running;
   $('listenLabel').textContent = running ? (active ? 'Listening' : 'Waiting for speech') : '';
 }
@@ -39,6 +41,20 @@ function onPartial(committed, pending) {
   $('capCurrent').hidden = false;
   $('capCommitted').textContent = committed;
   $('capPending').textContent = pending ? ' ' + pending : '';
+}
+// The final pass is the authoritative text of an utterance (it can add or
+// correct words the live text had): it replaces the folded line, and the
+// live line too when no new utterance has begun.
+function onFinal(text) {
+  if (!text) return;
+  $('stageIdle').hidden = true;
+  $('capOlder').textContent = text;
+  $('capOlder').hidden = false;
+  if (!speaking) {
+    $('capCommitted').textContent = '';
+    $('capPending').textContent = '';
+    $('capCurrent').hidden = true;
+  }
 }
 function onTranslated(p) {
   $('capTranslated').textContent = p.translated;
@@ -135,8 +151,12 @@ function renderDevices(p) {
   $('btnStartStop').disabled = firstRunNeeded || loading;
 
   const sel = $('selDevice');
-  sel.innerHTML = (p.devices || []).map((d, i) =>
-    `<option value="${i}" ${i === p.savedIndex ? 'selected' : ''}>${esc(d)}</option>`).join('');
+  // Selected by where the saved microphone is now (the host resolves its
+  // name); a saved microphone that is unplugged stays visible as such
+  // rather than silently becoming whichever device took its number.
+  sel.innerHTML = (p.savedMissing ? `<option value="-2" selected disabled>${esc(p.savedMissing)} (not connected)</option>` : '') +
+    (p.devices || []).map((d, i) =>
+      `<option value="${i}" ${!p.savedMissing && i === p.savedIndex ? 'selected' : ''}>${esc(d)}</option>`).join('');
   const rateSel = $('selRate');
   if (![...rateSel.options].some(o => parseInt(o.value, 10) === p.intervalMs))
     rateSel.add(new Option((p.intervalMs / 1000).toFixed(1).replace(/\.0$/, '') + ' s', p.intervalMs));
@@ -560,6 +580,7 @@ function onMessage(raw) {
     case 'sttModels': renderModels(p); break;
     case 'sttPlayers': renderSeen(p); break;
     case 'sttPartial': onPartial(p.committed, p.pending); break;
+    case 'sttFinal': onFinal(p.text); break;
     case 'sttTranslated': onTranslated(p); break;
     case 'sttSpeech': setSpeech(p.active); if (!p.active) foldCaption(); break;
     case 'sttMeter': $('meterBar').style.width = Math.round((p.level ?? 0) * 100) + '%'; break;
