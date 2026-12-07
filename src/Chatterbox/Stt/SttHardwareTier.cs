@@ -120,6 +120,13 @@ public static class SttHardwareTier
             return (false, "libcuda.so.1 is installed but the NVIDIA kernel module is not loaded");
         if (driverMajor is { } d && d < MinDriverMajor)
             return (false, $"NVIDIA driver {d} is older than CUDA 13 needs ({MinDriverMajor} or newer)");
+        // TODO(human): policy when the card's compute capability is UNKNOWN (no
+        // nvidia-smi: RPM Fusion's driver does not require the -cuda sub-package
+        // that ships it). Today the card gets the benefit of the doubt and the
+        // pack is offered; a Pascal/Maxwell owner without nvidia-smi then hits
+        // an abort inside ggml at the first CUDA pass. Alternatives: refuse the
+        // GPU tier until nvidia-smi is installed (and say so in the verdict),
+        // or read the PCI device id from lspci and map it to an architecture.
         if (computeCap is { } c && c < MinComputeCapability)
             return (false, $"GPU compute capability {c.ToString("0.0", CultureInfo.InvariantCulture)} is below CUDA 13's minimum " +
                            $"({MinComputeCapability.ToString("0.0", CultureInfo.InvariantCulture)}, Turing or newer)");
